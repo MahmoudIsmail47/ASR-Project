@@ -11,3 +11,16 @@ torch>=2.1
 torchaudio>=2.1
 silero-vad>=5.1
 panns-inference>=0.1.1
+
+# Step 6 ASR + Agreement + Dialect Tagging dependencies
+transformers>=5.4.0
+accelerate>=1.0.0
+bitsandbytes>=0.43.0
+huggingface-hub>=0.26.0
+safetensors>=0.4.5
+sentencepiece>=0.2.0
+protobuf>=4.25.0
+qwen-asr
+jiwer>=3.0.4
+speechbrain>=1.0.0
+# Optional swap backend: faster-whisper>=1.0.0

@@ -14,8 +14,12 @@ Pipeline for building a labelled Arabic speech corpus from online videos.
    pip install -r requirements.txt
    ```
    > **Note:** On first run, `panns_inference` downloads its SoundEventDetection CNN checkpoint (~327 MB) via `wget` if not already cached in `~/panns_data/`.
+   >
+   > **4 GB VRAM Defaults (GTX 1650 Ti):** Step 6 defaults to `NAMAA-Space/cohere-transcribe-arabic-07-2026-int4` (4-bit NF4), `audarai/Audar-ASR-V1-Flash` (0.78B FP16, `batch_size=1`), and `NAMAA-Space/nadi26-adi20-ecapa-tdnn` run sequentially with GPU memory unloaded between passes (< 3 GB peak VRAM).
+   >
+   > **Optional Larger GPU / Gated Models:** To run the full 2B checkpoints instead (`CohereLabs/cohere-transcribe-arabic-07-2026`, gated, + `audarai/Audar-ASR-V1-Turbo`), log in with `huggingface-cli login` and pass `--model-a` / `--model-b` (and optionally `--load-in-4bit` / `--batch-size 8`).
 
-## Steps 1–4 Pipeline CLI
+## Steps 1–6 Pipeline CLI
 
 ```bash
 # Step 1: Download video (<=360p preferred with fallback) + save meta.json
@@ -41,9 +45,14 @@ python plot_segments.py data/VIDEO_ID/audio.wav 120 60
 python snr.py data/VIDEO_ID/audio.wav --threshold 20.0
 # Export 20 borderline / method-disagreement segments for threshold tuning:
 python snr.py data/VIDEO_ID/audio.wav --threshold 20.0 --export-border 20
+
+# Step 6: Run Dual ASR (Cohere INT4 + Audar-ASR-V1-Flash) + ADI-20 Dialect Tagging
+python asr.py data/VIDEO_ID/audio.wav --export-txt
+# Optional standalone dialect tagging pass:
+python dialect.py data/VIDEO_ID/audio.wav
 ```
 
-## Outputs & Steps 5–8 Handoff Contract
+## Outputs & Steps 7–8 Handoff Contract
 
 Each processed video writes to `data/<VIDEO_ID>/`:
 
@@ -52,10 +61,12 @@ Each processed video writes to `data/<VIDEO_ID>/`:
 - `audio_scores.npz` — Frame-level 100 FPS arrays: `sp` (`Speech`), `mu` (`Music`), `sg` (`Singing`), `db` (RMS dBFS), and optional `vad` (Silero speech mask).
 - `audio_regions.csv` — Region table with columns: `region_id, start, end, label, confidence, source`.
 - `audio_segments.csv` — 5–15 s `speech` and `mixed` segments with deterministic `seg_id` (`<VIDEO_ID>_<start_ms>_<end_ms>`), `region_id`, `region_confidence`, `start_edge`, `end_edge`, `needs_check`, and `file`.
-- `audio_segments/<seg_id>.wav` — Extracted 16 kHz mono `PCM_16` segment WAVs.
+- `audio_segments/<seg_id>.wav` — Extracted 16 kHz mono `PCM_16` segment WAVs (plus `<seg_id>.txt` when `--export-txt` is enabled).
 - `audio_segments_skipped.csv` — Spans dropped because they were `< 1 s`, had no VAD speech, or fell `< 5 s`.
 - `audio_snr.csv` — Step 5 segment SNR results (`snr_energy_db`, `snr_energy_source`, `snr_wada_db`, `snr_squim_db`, `squim_stoi`, `squim_pesq`, `snr_combined_db`, `snr_label`, `snr_disagree`, `snr_source`).
 - `audio_snr_hist.png` — Step 5 `speech` vs. `mixed` SNR distribution histograms across all 3 methods + combined SNR.
-- Helper APIs in `segment.py` for Steps 5–8:
+- `audio_asr.csv` — Step 6 transcripts (`asr_a`, `asr_b`, normalized forms, `wer`, `cer`, `word_diff`, `final_transcript`, `status`, `transcript_source`, `asr_model_a`, `asr_model_b`, `dialect`, `dialect_conf`, `dialect_top2`).
+- `audio_asr_cache.json` / `audio_dialect_cache.json` — Per-`seg_id` resumable inference caches.
+- Helper APIs in `segment.py` for Steps 7–8:
   - `resegment_region(wav, region_id)` updates one edited region without renumbering untouched segments.
-  - `build_corpus_skeleton(wav, include_silence=False)` merges `speech`/`mixed` segments (automatically joining `audio_snr.csv` if present) with `music` regions into a unified DataFrame ready for ASR (Step 6) and human annotation (Step 8).
+  - `build_corpus_skeleton(wav, include_silence=False)` merges `speech`/`mixed` segments (automatically joining `audio_snr.csv`, `audio_asr.csv`, and `audio_dialect.csv`) with `music` regions into a unified DataFrame for Step 8 annotation and final Step 7 CSV export.

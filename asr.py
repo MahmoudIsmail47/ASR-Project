@@ -1,0 +1,790 @@
+# asr.py -- Step 6: Dual Arabic ASR + Normalization + jiwer Agreement + Dialect Tagging
+# usage: python asr.py data/VIDEO_ID/audio.wav [--no-dialect] [--export-txt]
+import argparse
+import gc
+import json
+import math
+import re
+import unicodedata
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Tuple
+import numpy as np
+import pandas as pd
+import soundfile as sf
+import torch
+from tqdm import tqdm
+
+from dialect import DEFAULT_MODEL as DEFAULT_DIALECT_MODEL, DIALECT_COLS, Adi20DialectTagger
+
+SR = 16000
+DEFAULT_MODEL_A = "NAMAA-Space/cohere-transcribe-arabic-07-2026-int4"
+DEFAULT_MODEL_B = "audarai/Audar-ASR-V1-Flash"
+
+P = dict(
+    max_cer_agree=0.02,          # PDF rule: identical or CER <= 2% -> auto-accepted
+    max_word_diff_review=3,      # PDF rule: <= 3 different words -> human chooses/edits; > 3 -> difficult
+    max_new_tokens=256,
+    language_a="ar",
+    language_b="Arabic",
+    punctuation_a=True,
+    batch_size_b=1,              # 4 GB VRAM-safe default (GTX 1650 Ti); raise via --batch-size
+    load_in_4bit=False,          # pass --load-in-4bit if swapping in non-quantized 2B+ models
+    hallucination_max_repeat=4,  # block degenerate repetition loops from auto-accept
+)
+
+ASR_COLS = [
+    "asr_a",
+    "asr_b",
+    "asr_a_norm",
+    "asr_b_norm",
+    "wer",
+    "cer",
+    "word_diff",
+    "final_transcript",
+    "status",
+    "transcript_source",
+    "asr_model_a",
+    "asr_model_b",
+    "dialect",
+    "dialect_conf",
+    "dialect_top2",
+]
+
+# Arabic diacritics / tashkeel, Quranic marks, and tatweel
+_AR_DIACRITICS_RE = re.compile(r"[\u0610-\u061A\u064B-\u065F\u0670\u06D6-\u06ED\u0640]")
+_ALEF_VARIANTS_RE = re.compile(r"[أإآٱ]")
+_WS_RE = re.compile(r"\s+")
+
+
+def default_device() -> str:
+    """Use CUDA automatically when available, otherwise CPU."""
+    return "cuda" if torch.cuda.is_available() else "cpu"
+
+
+def _pick_torch_dtype(device: str):
+    if device == "cuda":
+        cap = torch.cuda.get_device_capability() if hasattr(torch.cuda, "get_device_capability") else (0, 0)
+        if cap[0] >= 8 and hasattr(torch.cuda, "is_bf16_supported") and torch.cuda.is_bf16_supported():
+            return torch.bfloat16
+        return torch.float16
+    return torch.float32
+
+
+def _make_bnb_4bit_config(dtype):
+    from transformers import BitsAndBytesConfig
+
+    return BitsAndBytesConfig(
+        load_in_4bit=True,
+        bnb_4bit_quant_type="nf4",
+        bnb_4bit_use_double_quant=True,
+        bnb_4bit_compute_dtype=dtype,
+    )
+
+
+def normalize_arabic(text) -> str:
+    """Normalize Arabic text for fair ASR comparison per PDF Steps 6 rules 1-4."""
+    if text is None or (isinstance(text, float) and math.isnan(text)):
+        return ""
+    s = str(text).strip()
+    if not s:
+        return ""
+
+    # 1. Remove diacritics and tatweel
+    s = _AR_DIACRITICS_RE.sub("", s)
+    # 2. Normalize Hamzat / Alef variants to bare Alef
+    s = _ALEF_VARIANTS_RE.sub("ا", s)
+    # 3. Convert Taa Marbuta -> Haa
+    s = s.replace("ة", "ه")
+    # 4. Convert Alef Maqsura -> Yaa
+    s = s.replace("ى", "ي")
+    # 5. Strip punctuation into spaces (never gluing words together) & collapse whitespace
+    s = "".join(" " if unicodedata.category(ch).startswith("P") else ch for ch in s)
+    return _WS_RE.sub(" ", s).strip()
+
+
+def is_degenerate_transcript(norm_text: str, max_repeat: int = 4) -> bool:
+    """Detect repetitive ASR hallucination loops (e.g. same n-gram >= max_repeat times)."""
+    words = norm_text.split()
+    if len(words) < max_repeat:
+        return False
+    for n in (1, 2, 3):
+        if len(words) < n * max_repeat:
+            continue
+        streak = 1
+        prev = tuple(words[:n])
+        for idx in range(n, len(words) - n + 1, n):
+            cur = tuple(words[idx : idx + n])
+            if cur == prev:
+                streak += 1
+                if streak >= max_repeat:
+                    return True
+            else:
+                prev = cur
+                streak = 1
+    return False
+
+
+def _edit_distance(a: Sequence, b: Sequence) -> int:
+    """Standard Levenshtein edit distance used when jiwer is unavailable."""
+    if len(a) < len(b):
+        a, b = b, a
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, start=1):
+        cur = [i]
+        for j, cb in enumerate(b, start=1):
+            cost = 0 if ca == cb else 1
+            cur.append(min(cur[-1] + 1, prev[j] + 1, prev[j - 1] + cost))
+        prev = cur
+    return prev[-1]
+
+
+def _compute_error_metrics(norm_a: str, norm_b: str) -> Tuple[float, float, int]:
+    """Compute (wer, cer, word_diff) via jiwer when available, else exact Levenshtein."""
+    try:
+        import jiwer
+
+        w_out = jiwer.process_words(norm_a, norm_b)
+        word_diff = int(w_out.substitutions + w_out.insertions + w_out.deletions)
+        wer = float(w_out.wer)
+        cer = float(jiwer.cer(norm_a, norm_b))
+        return wer, cer, word_diff
+    except ImportError:
+        wa, wb = norm_a.split(), norm_b.split()
+        word_diff = _edit_distance(wa, wb)
+        wer = word_diff / max(1, len(wa))
+        char_diff = _edit_distance(list(norm_a), list(norm_b))
+        cer = char_diff / max(1, len(norm_a))
+        return wer, cer, word_diff
+
+
+def compare_transcripts(asr_a: str, asr_b: str, p: dict = P) -> dict:
+    """Apply Arabic normalization + jiwer WER/CER + 3-way agreement rules."""
+    raw_a = "" if asr_a is None or (isinstance(asr_a, float) and math.isnan(asr_a)) else str(asr_a).strip()
+    raw_b = "" if asr_b is None or (isinstance(asr_b, float) and math.isnan(asr_b)) else str(asr_b).strip()
+    norm_a = normalize_arabic(raw_a)
+    norm_b = normalize_arabic(raw_b)
+
+    if not norm_a and not norm_b:
+        return dict(
+            asr_a_norm="",
+            asr_b_norm="",
+            wer=1.0,
+            cer=1.0,
+            word_diff=0,
+            final_transcript="",
+            status="difficult",
+            transcript_source="",
+        )
+
+    if not norm_a or not norm_b:
+        wdiff = len((norm_a or norm_b).split())
+        status = "needs_review" if wdiff <= p["max_word_diff_review"] else "difficult"
+        return dict(
+            asr_a_norm=norm_a,
+            asr_b_norm=norm_b,
+            wer=1.0,
+            cer=1.0,
+            word_diff=wdiff,
+            final_transcript="",
+            status=status,
+            transcript_source="",
+        )
+
+    wer, cer, word_diff = _compute_error_metrics(norm_a, norm_b)
+    max_rep = int(p.get("hallucination_max_repeat", 4))
+    if is_degenerate_transcript(norm_a, max_rep) or is_degenerate_transcript(norm_b, max_rep):
+        return dict(
+            asr_a_norm=norm_a,
+            asr_b_norm=norm_b,
+            wer=round(wer, 4),
+            cer=round(cer, 4),
+            word_diff=word_diff,
+            final_transcript="",
+            status="difficult",
+            transcript_source="",
+        )
+
+    if norm_a == norm_b or cer <= p["max_cer_agree"]:
+        status = "accepted"
+        transcript_source = "auto_agree"
+        final_transcript = raw_a  # store raw asr_a on auto-agree
+    elif word_diff <= p["max_word_diff_review"]:
+        status = "needs_review"
+        transcript_source = ""
+        final_transcript = ""
+    else:
+        status = "difficult"
+        transcript_source = ""
+        final_transcript = ""
+
+    return dict(
+        asr_a_norm=norm_a,
+        asr_b_norm=norm_b,
+        wer=round(wer, 4),
+        cer=round(cer, 4),
+        word_diff=word_diff,
+        final_transcript=final_transcript,
+        status=status,
+        transcript_source=transcript_source,
+    )
+
+
+class BaseASRBackend:
+    """Common pluggable ASR engine interface with explicit GPU cleanup."""
+
+    def __init__(self, model_id: str, device: Optional[str] = None) -> None:
+        self.model_id = model_id
+        self.device = device or default_device()
+
+    def transcribe_file(self, wav_path: Path) -> str:
+        raise NotImplementedError
+
+    def transcribe_batch(self, wav_paths: List[Path]) -> List[str]:
+        return [self.transcribe_file(p) for p in wav_paths]
+
+    def unload(self) -> None:
+        for attr in ("model", "processor", "pipe"):
+            if hasattr(self, attr):
+                setattr(self, attr, None)
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+
+def _load_16k_mono(wav_path: Path) -> np.ndarray:
+    audio, sr = sf.read(str(wav_path), dtype="float32")
+    if audio.ndim > 1:
+        audio = audio.mean(axis=1)
+    if sr != SR:
+        import librosa
+
+        audio = librosa.resample(audio, orig_sr=sr, target_sr=SR)
+    return np.asarray(audio, dtype=np.float32)
+
+
+class CohereTranscribeBackend(BaseASRBackend):
+    """Hugging Face CohereAsrForConditionalGeneration backend (supports pre-quantized INT4 & runtime 4-bit)."""
+
+    def __init__(
+        self,
+        model_id: str = DEFAULT_MODEL_A,
+        device: Optional[str] = None,
+        language: str = "ar",
+        punctuation: bool = True,
+        max_new_tokens: int = 256,
+        load_in_4bit: bool = False,
+    ) -> None:
+        super().__init__(model_id, device)
+        self.language = language
+        self.punctuation = punctuation
+        self.max_new_tokens = max_new_tokens
+
+        from transformers import AutoProcessor, CohereAsrForConditionalGeneration
+
+        dtype = _pick_torch_dtype(self.device)
+        is_prequant = any(tok in model_id.lower() for tok in ("int4", "4bit", "bnb"))
+        load_kw = {
+            "device_map": "auto" if self.device == "cuda" else None,
+            "torch_dtype": dtype,
+        }
+        if load_in_4bit and not is_prequant and self.device == "cuda":
+            load_kw["quantization_config"] = _make_bnb_4bit_config(dtype)
+
+        try:
+            self.processor = AutoProcessor.from_pretrained(model_id)
+            self.model = CohereAsrForConditionalGeneration.from_pretrained(model_id, **load_kw)
+            if self.device != "cuda" and not is_prequant:
+                self.model.to(self.device)
+            self.model.eval()
+        except Exception as exc:
+            msg = str(exc)
+            if any(tok in msg.lower() for tok in ("401", "403", "gated", "restricted", "token")):
+                raise RuntimeError(
+                    f"Access denied loading gated model '{model_id}'. "
+                    "Accept the model terms on its Hugging Face page, then run "
+                    "`huggingface-cli login` or set `HF_TOKEN`."
+                ) from exc
+            raise
+
+    def transcribe_file(self, wav_path: Path) -> str:
+        audio = _load_16k_mono(wav_path)
+        if len(audio) < 800 or float(np.abs(audio).max()) < 1e-7:
+            return ""
+        inputs = self.processor(
+            audio,
+            sampling_rate=SR,
+            return_tensors="pt",
+            language=self.language,
+            punctuation=self.punctuation,
+        )
+        dev = getattr(self.model, "device", self.device)
+        m_dtype = getattr(self.model, "dtype", torch.float16 if self.device == "cuda" else torch.float32)
+        moved = {}
+        for k, v in inputs.items():
+            if hasattr(v, "to"):
+                if hasattr(v, "is_floating_point") and v.is_floating_point():
+                    moved[k] = v.to(device=dev, dtype=m_dtype)
+                else:
+                    moved[k] = v.to(device=dev)
+            else:
+                moved[k] = v
+        with torch.no_grad():
+            outputs = self.model.generate(**moved, max_new_tokens=self.max_new_tokens)
+        return self.processor.batch_decode(outputs, skip_special_tokens=True)[0].strip()
+
+
+class QwenAsrBackend(BaseASRBackend):
+    """Audar-ASR / Qwen3-ASR backend via qwen-asr (primary) or FP16 transformers fallback."""
+
+    def __init__(
+        self,
+        model_id: str = DEFAULT_MODEL_B,
+        device: Optional[str] = None,
+        language: str = "Arabic",
+        batch_size: int = 1,
+        max_new_tokens: int = 256,
+        load_in_4bit: bool = False,
+    ) -> None:
+        super().__init__(model_id, device)
+        self.language = language
+        self.batch_size = batch_size
+        self.max_new_tokens = max_new_tokens
+        self.mode = "qwen_asr"
+
+        dtype = _pick_torch_dtype(self.device)
+        try:
+            from qwen_asr import Qwen3ASRModel
+
+            load_kw = dict(
+                dtype=dtype,
+                device_map="cuda:0" if self.device == "cuda" else "cpu",
+                max_inference_batch_size=batch_size,
+                max_new_tokens=max_new_tokens,
+            )
+            if load_in_4bit and self.device == "cuda":
+                load_kw["quantization_config"] = _make_bnb_4bit_config(dtype)
+            self.model = Qwen3ASRModel.from_pretrained(model_id, **load_kw)
+        except ImportError:
+            from transformers import pipeline
+
+            print(
+                f"[WARN] `qwen-asr` not installed; falling back to `transformers` pipeline "
+                f"with trust_remote_code=True for '{model_id}'."
+            )
+            self.mode = "hf_pipe"
+            pipe_kw = dict(
+                model=model_id,
+                trust_remote_code=True,
+                torch_dtype=dtype,
+                device=0 if self.device == "cuda" else -1,
+            )
+            if load_in_4bit and self.device == "cuda":
+                pipe_kw["model_kwargs"] = {"quantization_config": _make_bnb_4bit_config(dtype)}
+            self.pipe = pipeline("automatic-speech-recognition", **pipe_kw)
+
+    def transcribe_file(self, wav_path: Path) -> str:
+        return self.transcribe_batch([wav_path])[0]
+
+    def transcribe_batch(self, wav_paths: List[Path]) -> List[str]:
+        if self.mode == "qwen_asr":
+            results = self.model.transcribe(
+                audio=[str(p) for p in wav_paths],
+                language=[self.language] * len(wav_paths),
+            )
+            return [getattr(r, "text", str(r)).strip() for r in results]
+        out = []
+        for p in wav_paths:
+            res = self.pipe(str(p))
+            out.append((res.get("text", "") if isinstance(res, dict) else str(res)).strip())
+        return out
+
+
+class FasterWhisperBackend(BaseASRBackend):
+    """Optional faster-whisper backend for model swaps / comparisons."""
+
+    def __init__(self, model_id: str, device: Optional[str] = None, language: str = "ar") -> None:
+        super().__init__(model_id, device)
+        from faster_whisper import WhisperModel
+
+        clean_id = model_id.split("whisper:", 1)[-1]
+        compute_type = "float16" if self.device == "cuda" else "int8"
+        self.language = language
+        self.model = WhisperModel(clean_id, device=self.device, compute_type=compute_type)
+
+    def transcribe_file(self, wav_path: Path) -> str:
+        segs, _ = self.model.transcribe(
+            str(wav_path),
+            language=self.language,
+            condition_on_previous_text=False,
+        )
+        return " ".join(s.text.strip() for s in segs).strip()
+
+
+class HfPipelineBackend(BaseASRBackend):
+    """Generic Hugging Face ASR pipeline backend (supports MMS adapter='ara')."""
+
+    def __init__(self, model_id: str, device: Optional[str] = None) -> None:
+        super().__init__(model_id, device)
+        from transformers import pipeline
+
+        clean_id = model_id.split("hf:", 1)[-1]
+        kw = {}
+        if "mms" in clean_id.lower():
+            kw["model_kwargs"] = {"target_lang": "ara", "ignore_mismatched_sizes": True}
+        self.pipe = pipeline(
+            "automatic-speech-recognition",
+            model=clean_id,
+            device=0 if self.device == "cuda" else -1,
+            **kw,
+        )
+
+    def transcribe_file(self, wav_path: Path) -> str:
+        res = self.pipe(str(wav_path))
+        return (res.get("text", "") if isinstance(res, dict) else str(res)).strip()
+
+
+def create_backend(model_spec: str, device: Optional[str] = None, p: dict = P) -> BaseASRBackend:
+    """Instantiate the matching ASR backend from a Hugging Face repo ID or prefix."""
+    low = model_spec.lower()
+    use_4bit = bool(p.get("load_in_4bit", False))
+    if low.startswith("cohere:") or "cohere-transcribe" in low:
+        return CohereTranscribeBackend(
+            model_id=model_spec.split("cohere:", 1)[-1],
+            device=device,
+            language=p["language_a"],
+            punctuation=p["punctuation_a"],
+            max_new_tokens=p["max_new_tokens"],
+            load_in_4bit=use_4bit,
+        )
+    if low.startswith("qwen:") or "audar" in low or "qwen" in low:
+        return QwenAsrBackend(
+            model_id=model_spec.split("qwen:", 1)[-1],
+            device=device,
+            language=p["language_b"],
+            batch_size=p["batch_size_b"],
+            max_new_tokens=p["max_new_tokens"],
+            load_in_4bit=use_4bit,
+        )
+    if low.startswith("whisper:") or "faster-whisper" in low or low in {
+        "tiny", "base", "small", "medium", "large-v2", "large-v3", "large-v3-turbo", "turbo",
+    }:
+        return FasterWhisperBackend(model_id=model_spec, device=device, language=p["language_a"])
+    return HfPipelineBackend(model_id=model_spec, device=device)
+
+
+def transcribe_segment(
+    wav_path,
+    backend_a: BaseASRBackend,
+    backend_b: BaseASRBackend,
+    dialect_tagger: Optional[Adi20DialectTagger] = None,
+    p: dict = P,
+) -> dict:
+    """Transcribe and score one WAV segment (reusable in Step 8 after manual edits)."""
+    wav_path = Path(wav_path)
+    text_a = backend_a.transcribe_file(wav_path)
+    text_b = backend_b.transcribe_file(wav_path)
+    comp = compare_transcripts(text_a, text_b, p=p)
+    if dialect_tagger is not None:
+        d_res = dialect_tagger.predict_file(wav_path)
+    else:
+        d_res = dict(dialect="", dialect_conf=np.nan, dialect_top2="")
+    return dict(
+        asr_a=text_a,
+        asr_b=text_b,
+        **comp,
+        asr_model_a=backend_a.model_id,
+        asr_model_b=backend_b.model_id,
+        **d_res,
+    )
+
+
+def recompute_agreement(
+    asr_df_or_csv,
+    max_cer_agree: float = 0.02,
+    max_word_diff_review: int = 3,
+    p: dict = P,
+) -> pd.DataFrame:
+    """Re-apply agreement thresholds without re-running ASR; preserves human_* rows."""
+    is_path = isinstance(asr_df_or_csv, (str, Path))
+    df = pd.read_csv(asr_df_or_csv) if is_path else asr_df_or_csv.copy()
+    if df.empty:
+        if is_path:
+            df.to_csv(asr_df_or_csv, index=False)
+        return df
+
+    local_p = {
+        **p,
+        "max_cer_agree": max_cer_agree,
+        "max_word_diff_review": max_word_diff_review,
+    }
+    rows = df.to_dict("records")
+    for row in rows:
+        tsrc = str(row.get("transcript_source", "") or "")
+        if tsrc.startswith("human_"):
+            continue
+        comp = compare_transcripts(row.get("asr_a", ""), row.get("asr_b", ""), p=local_p)
+        row.update(comp)
+
+    out = pd.DataFrame(rows, columns=list(df.columns))
+    if is_path:
+        out.to_csv(asr_df_or_csv, index=False)
+    return out
+
+
+def export_transcript_txts(
+    asr_df_or_csv,
+    out_dir: Optional[Path] = None,
+    only_accepted: bool = True,
+) -> int:
+    """Write matching UTF-8 <seg_id>.txt files alongside segment .wav deliverables."""
+    if isinstance(asr_df_or_csv, (str, Path)):
+        src_path = Path(asr_df_or_csv)
+        df = pd.read_csv(src_path)
+        if out_dir is None:
+            stem_name = src_path.stem.replace("_asr", "")
+            out_dir = src_path.parent / f"{stem_name}_segments"
+    else:
+        df = asr_df_or_csv
+        if out_dir is None:
+            raise ValueError("out_dir must be specified when passing a DataFrame")
+
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    written = 0
+    for r in df.itertuples():
+        if only_accepted and getattr(r, "status", "") != "accepted":
+            continue
+        text = getattr(r, "final_transcript", "")
+        if text is None or (isinstance(text, float) and math.isnan(text)):
+            text = ""
+        text = str(text).strip()
+        if not text:
+            continue
+        (out_dir / f"{r.seg_id}.txt").write_text(text + "\n", encoding="utf-8")
+        written += 1
+    print(f"exported {written} .txt transcripts to {out_dir}")
+    return written
+
+
+def _ensure_segment_wavs(df: pd.DataFrame, wav: Path, seg_dir: Path) -> Dict[str, Path]:
+    seg_dir.mkdir(parents=True, exist_ok=True)
+    paths: Dict[str, Path] = {}
+    full_wav = None
+    for r in df.itertuples():
+        fname = str(getattr(r, "file", "") or f"{r.seg_id}.wav")
+        fp = seg_dir / fname
+        if not fp.is_file():
+            if full_wav is None:
+                full_wav, sr_w = sf.read(str(wav), dtype="int16")
+                assert sr_w == SR, f"expected {SR} Hz WAV, got {sr_w}"
+            s_i = max(0, int(round(float(r.start) * SR)))
+            e_i = min(len(full_wav), int(round(float(r.end) * SR)))
+            sf.write(str(fp), full_wav[s_i:e_i], SR, subtype="PCM_16")
+        paths[r.seg_id] = fp
+    return paths
+
+
+def _load_asr_cache(cache_path: Path, model_a: str, model_b: str, force: bool) -> dict:
+    if cache_path.is_file() and not force:
+        c = json.loads(cache_path.read_text(encoding="utf-8"))
+        cache_a = dict(c.get("asr_a", {})) if c.get("asr_a_model") == model_a else {}
+        cache_b = dict(c.get("asr_b", {})) if c.get("asr_b_model") == model_b else {}
+        return {
+            "asr_a_model": model_a,
+            "asr_b_model": model_b,
+            "asr_a": cache_a,
+            "asr_b": cache_b,
+        }
+    return {"asr_a_model": model_a, "asr_b_model": model_b, "asr_a": {}, "asr_b": {}}
+
+
+def _save_asr_cache(cache_path: Path, cache: dict) -> None:
+    cache_path.write_text(json.dumps(cache, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _print_summary(df: pd.DataFrame) -> None:
+    if df.empty:
+        print("\nasr: 0 segments (empty)")
+        return
+    n = len(df)
+    counts = df["status"].value_counts()
+    acc = sum(1 for s in df["status"] if s == "accepted")
+    rev = sum(1 for s in df["status"] if s == "needs_review")
+    diff = sum(1 for s in df["status"] if s == "difficult")
+    print(
+        f"\nasr segments: {n} | accepted: {acc} ({acc / n * 100:.1f}%) | "
+        f"needs_review: {rev} ({rev / n * 100:.1f}%) | difficult: {diff} ({diff / n * 100:.1f}%)"
+    )
+    print(f"mean WER: {df['wer'].mean():.3f} | mean CER: {df['cer'].mean():.3f}")
+    if "snr_label" in df.columns:
+        for grp in ("clean", "noisy"):
+            sub = df[df["snr_label"] == grp]
+            if not sub.empty:
+                a_pct = sum(1 for s in sub["status"] if s == "accepted") / len(sub) * 100.0
+                print(f"  {grp:5s} (n={len(sub)}): accepted {a_pct:.1f}% | mean CER {sub['cer'].mean():.3f}")
+    if "dialect" in df.columns and any(str(d) for d in df["dialect"]):
+        print("dialect counts:\n" + df["dialect"].value_counts().to_string())
+
+
+def run(
+    wav,
+    model_a: str = DEFAULT_MODEL_A,
+    model_b: str = DEFAULT_MODEL_B,
+    run_dialect: bool = True,
+    dialect_model: str = DEFAULT_DIALECT_MODEL,
+    cer_agree: float = 0.02,
+    word_diff_review: int = 3,
+    batch_size: Optional[int] = None,
+    load_in_4bit: bool = False,
+    device: Optional[str] = None,
+    force: bool = False,
+    export_txt: bool = False,
+    p: dict = P,
+) -> pd.DataFrame:
+    """Run dual ASR, Arabic normalization, agreement rules, and optional dialect tagging."""
+    local_p = {
+        **p,
+        "max_cer_agree": cer_agree,
+        "max_word_diff_review": word_diff_review,
+        "batch_size_b": batch_size if batch_size is not None else p.get("batch_size_b", 1),
+        "load_in_4bit": load_in_4bit or bool(p.get("load_in_4bit", False)),
+    }
+    wav = Path(wav)
+    stem = wav.with_suffix("")
+    snr_csv = Path(f"{stem}_snr.csv")
+    seg_csv = Path(f"{stem}_segments.csv")
+    in_csv = snr_csv if snr_csv.is_file() else seg_csv
+    df_in = pd.read_csv(in_csv)
+    out_csv = Path(f"{stem}_asr.csv")
+
+    if df_in.empty:
+        empty_cols = list(df_in.columns) + [c for c in ASR_COLS if c not in df_in.columns]
+        empty_df = pd.DataFrame([], columns=empty_cols)
+        empty_df.to_csv(out_csv, index=False)
+        _print_summary(empty_df)
+        return empty_df
+
+    seg_dir = Path(f"{stem}_segments")
+    seg_paths = _ensure_segment_wavs(df_in, wav, seg_dir)
+    dev = device or default_device()
+    cache_path = Path(f"{stem}_asr_cache.json")
+    cache = _load_asr_cache(cache_path, model_a, model_b, force)
+
+    # Pass 1: Model A (Cohere Transcribe Arabic by default) -> unload to free VRAM
+    missing_a = [sid for sid in df_in["seg_id"] if sid not in cache["asr_a"]]
+    if missing_a:
+        backend_a = create_backend(model_a, device=dev, p=local_p)
+        try:
+            for idx, sid in enumerate(tqdm(missing_a, desc="ASR-A"), start=1):
+                cache["asr_a"][sid] = backend_a.transcribe_file(seg_paths[sid])
+                if idx % 10 == 0 or idx == len(missing_a):
+                    _save_asr_cache(cache_path, cache)
+        finally:
+            backend_a.unload()
+
+    # Pass 2: Model B (Audar ASR V1 Turbo by default) -> unload to free VRAM
+    missing_b = [sid for sid in df_in["seg_id"] if sid not in cache["asr_b"]]
+    if missing_b:
+        backend_b = create_backend(model_b, device=dev, p=local_p)
+        bs = max(1, int(local_p.get("batch_size_b", 8)))
+        try:
+            for start in tqdm(range(0, len(missing_b), bs), desc="ASR-B"):
+                batch_ids = missing_b[start : start + bs]
+                texts = backend_b.transcribe_batch([seg_paths[sid] for sid in batch_ids])
+                for sid, txt in zip(batch_ids, texts):
+                    cache["asr_b"][sid] = txt
+                _save_asr_cache(cache_path, cache)
+        finally:
+            backend_b.unload()
+
+    # Pass 3: Arabic dialect tagging (NADI-26 ECAPA-TDNN) -> unload to free VRAM
+    dialect_preds: Dict[str, dict] = {}
+    if run_dialect:
+        d_cache_path = Path(f"{stem}_dialect_cache.json")
+        if d_cache_path.is_file() and not force:
+            dc = json.loads(d_cache_path.read_text(encoding="utf-8"))
+            if dc.get("model") == dialect_model:
+                dialect_preds = dict(dc.get("preds", {}))
+        missing_d = [sid for sid in df_in["seg_id"] if sid not in dialect_preds]
+        if missing_d:
+            tagger = Adi20DialectTagger(repo_id=dialect_model, device=dev)
+            try:
+                for idx, sid in enumerate(tqdm(missing_d, desc="Dialect"), start=1):
+                    dialect_preds[sid] = tagger.predict_file(seg_paths[sid])
+                    if idx % 20 == 0 or idx == len(missing_d):
+                        d_cache_path.write_text(
+                            json.dumps(
+                                {"model": dialect_model, "preds": dialect_preds},
+                                ensure_ascii=False,
+                                indent=2,
+                            ),
+                            encoding="utf-8",
+                        )
+            finally:
+                tagger.unload()
+
+    # Pass 4: Agreement scoring & output CSV
+    rows = []
+    for r in df_in.itertuples():
+        sid = r.seg_id
+        ta = cache["asr_a"].get(sid, "")
+        tb = cache["asr_b"].get(sid, "")
+        comp = compare_transcripts(ta, tb, p=local_p)
+        d_res = (
+            dialect_preds.get(sid, dict(dialect="UNK", dialect_conf=0.0, dialect_top2=""))
+            if run_dialect
+            else dict(dialect="", dialect_conf=np.nan, dialect_top2="")
+        )
+        rows.append(
+            dict(
+                asr_a=ta,
+                asr_b=tb,
+                **comp,
+                asr_model_a=model_a,
+                asr_model_b=model_b,
+                **d_res,
+            )
+        )
+
+    df = df_in.copy()
+    for col in ASR_COLS:
+        df[col] = [row[col] for row in rows]
+
+    df.to_csv(out_csv, index=False)
+    print("\nwritten:", out_csv)
+    _print_summary(df)
+
+    if export_txt:
+        export_transcript_txts(df, out_dir=seg_dir, only_accepted=True)
+    return df
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser(description="Dual Arabic ASR + Agreement + Dialect Tagging (Step 6)")
+    ap.add_argument("wav", help="Path to 16 kHz mono WAV")
+    ap.add_argument("--model-a", default=DEFAULT_MODEL_A, help="Primary ASR model A")
+    ap.add_argument("--model-b", default=DEFAULT_MODEL_B, help="Secondary ASR model B")
+    ap.add_argument("--no-dialect", action="store_true", help="Skip ADI-20 dialect tagging")
+    ap.add_argument("--dialect-model", default=DEFAULT_DIALECT_MODEL, help="Dialect tagger model ID")
+    ap.add_argument("--cer-agree", type=float, default=0.02, help="Auto-agree CER ceiling (default 0.02)")
+    ap.add_argument("--word-diff-review", type=int, default=3, help="Max word diffs for needs_review")
+    ap.add_argument("--batch-size", type=int, default=1, help="Batch size for Model B (default 1 for 4 GB VRAM)")
+    ap.add_argument("--load-in-4bit", action="store_true", help="Enable runtime NF4 4-bit quantization (CUDA)")
+    ap.add_argument("--device", default=None, help="cuda or cpu (auto-detected if omitted)")
+    ap.add_argument("--force", action="store_true", help="Ignore caches and re-run models")
+    ap.add_argument("--export-txt", action="store_true", help="Write <seg_id>.txt beside accepted WAVs")
+    args = ap.parse_args()
+    run(
+        args.wav,
+        model_a=args.model_a,
+        model_b=args.model_b,
+        run_dialect=not args.no_dialect,
+        dialect_model=args.dialect_model,
+        cer_agree=args.cer_agree,
+        word_diff_review=args.word_diff_review,
+        batch_size=args.batch_size,
+        load_in_4bit=args.load_in_4bit,
+        device=args.device,
+        force=args.force,
+        export_txt=args.export_txt,
+    )

@@ -535,23 +535,39 @@ def resegment_region(wav, region_id: int, write_wav: bool = True, p: dict = P) -
 
 
 def build_corpus_skeleton(wav, include_silence: bool = False) -> pd.DataFrame:
-    """Merge speech/mixed segments (plus Step 5 SNR if present) with music regions for Steps 5-8."""
+    """Merge speech/mixed segments (plus Step 5 SNR & Step 6 ASR/dialect if present) with music regions."""
     wav = Path(wav)
     stem = wav.with_suffix("")
     vid = wav.parent.name
     regs = pd.read_csv(f"{stem}_regions.csv")
     segs = pd.read_csv(f"{stem}_segments.csv")
 
-    snr_path = Path(f"{stem}_snr.csv")
     snr_map = {}
+    snr_path = Path(f"{stem}_snr.csv")
     if snr_path.is_file():
         snr_df = pd.read_csv(snr_path)
         if not snr_df.empty:
             snr_map = {row["seg_id"]: row for row in snr_df.to_dict("records")}
 
+    asr_map = {}
+    asr_path = Path(f"{stem}_asr.csv")
+    if asr_path.is_file():
+        asr_df = pd.read_csv(asr_path)
+        if not asr_df.empty:
+            asr_map = {row["seg_id"]: row for row in asr_df.to_dict("records")}
+
+    dialect_map = {}
+    dialect_path = Path(f"{stem}_dialect.csv")
+    if dialect_path.is_file():
+        d_df = pd.read_csv(dialect_path)
+        if not d_df.empty:
+            dialect_map = {row["seg_id"]: row for row in d_df.to_dict("records")}
+
     records = []
     for r in segs.itertuples():
         srow = snr_map.get(r.seg_id, {})
+        arow = asr_map.get(r.seg_id, {})
+        drow = dialect_map.get(r.seg_id, {})
         records.append(
             dict(
                 video_id=getattr(r, "video_id", vid),
@@ -567,20 +583,31 @@ def build_corpus_skeleton(wav, include_silence: bool = False) -> pd.DataFrame:
                 end_edge=r.end_edge,
                 needs_check=bool(r.needs_check),
                 file=r.file,
-                snr_energy_db=srow.get("snr_energy_db", getattr(r, "snr_energy_db", np.nan)),
-                snr_energy_source=srow.get("snr_energy_source", getattr(r, "snr_energy_source", "")),
-                snr_wada_db=srow.get("snr_wada_db", getattr(r, "snr_wada_db", np.nan)),
-                snr_squim_db=srow.get("snr_squim_db", getattr(r, "snr_squim_db", np.nan)),
-                squim_stoi=srow.get("squim_stoi", getattr(r, "squim_stoi", np.nan)),
-                squim_pesq=srow.get("squim_pesq", getattr(r, "squim_pesq", np.nan)),
-                snr_combined_db=srow.get("snr_combined_db", getattr(r, "snr_combined_db", np.nan)),
-                snr_label=srow.get("snr_label", getattr(r, "snr_label", "")),
-                snr_disagree=bool(srow.get("snr_disagree", getattr(r, "snr_disagree", False))),
-                snr_source=srow.get("snr_source", getattr(r, "snr_source", "")),
-                asr_a="",
-                asr_b="",
-                final_transcript="",
-                status="pending",
+                snr_energy_db=arow.get("snr_energy_db", srow.get("snr_energy_db", getattr(r, "snr_energy_db", np.nan))),
+                snr_energy_source=arow.get("snr_energy_source", srow.get("snr_energy_source", getattr(r, "snr_energy_source", ""))),
+                snr_wada_db=arow.get("snr_wada_db", srow.get("snr_wada_db", getattr(r, "snr_wada_db", np.nan))),
+                snr_squim_db=arow.get("snr_squim_db", srow.get("snr_squim_db", getattr(r, "snr_squim_db", np.nan))),
+                squim_stoi=arow.get("squim_stoi", srow.get("squim_stoi", getattr(r, "squim_stoi", np.nan))),
+                squim_pesq=arow.get("squim_pesq", srow.get("squim_pesq", getattr(r, "squim_pesq", np.nan))),
+                snr_combined_db=arow.get("snr_combined_db", srow.get("snr_combined_db", getattr(r, "snr_combined_db", np.nan))),
+                snr_label=arow.get("snr_label", srow.get("snr_label", getattr(r, "snr_label", ""))),
+                snr_disagree=bool(arow.get("snr_disagree", srow.get("snr_disagree", getattr(r, "snr_disagree", False)))),
+                snr_source=arow.get("snr_source", srow.get("snr_source", getattr(r, "snr_source", ""))),
+                asr_a=arow.get("asr_a", ""),
+                asr_b=arow.get("asr_b", ""),
+                asr_a_norm=arow.get("asr_a_norm", ""),
+                asr_b_norm=arow.get("asr_b_norm", ""),
+                wer=arow.get("wer", np.nan),
+                cer=arow.get("cer", np.nan),
+                word_diff=arow.get("word_diff", np.nan),
+                final_transcript=arow.get("final_transcript", ""),
+                status=arow.get("status", "pending") or "pending",
+                transcript_source=arow.get("transcript_source", ""),
+                asr_model_a=arow.get("asr_model_a", ""),
+                asr_model_b=arow.get("asr_model_b", ""),
+                dialect=drow.get("dialect", arow.get("dialect", "")),
+                dialect_conf=drow.get("dialect_conf", arow.get("dialect_conf", np.nan)),
+                dialect_top2=drow.get("dialect_top2", arow.get("dialect_top2", "")),
                 edited_by="",
                 edit_notes="",
             )
@@ -616,8 +643,19 @@ def build_corpus_skeleton(wav, include_silence: bool = False) -> pd.DataFrame:
                 snr_source="",
                 asr_a="",
                 asr_b="",
+                asr_a_norm="",
+                asr_b_norm="",
+                wer=np.nan,
+                cer=np.nan,
+                word_diff=np.nan,
                 final_transcript="",
                 status="no_asr",
+                transcript_source="",
+                asr_model_a="",
+                asr_model_b="",
+                dialect="",
+                dialect_conf=np.nan,
+                dialect_top2="",
                 edited_by="",
                 edit_notes="",
             )
@@ -629,7 +667,9 @@ def build_corpus_skeleton(wav, include_silence: bool = False) -> pd.DataFrame:
         "needs_check", "file", "snr_energy_db", "snr_energy_source",
         "snr_wada_db", "snr_squim_db", "squim_stoi", "squim_pesq",
         "snr_combined_db", "snr_label", "snr_disagree", "snr_source",
-        "asr_a", "asr_b", "final_transcript", "status", "edited_by", "edit_notes",
+        "asr_a", "asr_b", "asr_a_norm", "asr_b_norm", "wer", "cer", "word_diff",
+        "final_transcript", "status", "transcript_source", "asr_model_a", "asr_model_b",
+        "dialect", "dialect_conf", "dialect_top2", "edited_by", "edit_notes",
     ]
     df = pd.DataFrame(records, columns=cols)
     if not df.empty:
