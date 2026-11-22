@@ -112,18 +112,18 @@ def highlight_word_diffs(text_a: str, text_b: str) -> Tuple[str, str]:
                 out_b.append(seg_b)
         elif tag == "replace":
             if seg_a:
-                out_a.append(f'<span style="background:#FEF08A;color:#854D0E;padding:1px 3px;border-radius:3px;">{seg_a}</span>')
+                out_a.append(f'<span style="background:#713F12;color:#FEF08A;padding:1px 4px;border-radius:3px;">{seg_a}</span>')
             if seg_b:
-                out_b.append(f'<span style="background:#FEF08A;color:#854D0E;padding:1px 3px;border-radius:3px;">{seg_b}</span>')
+                out_b.append(f'<span style="background:#713F12;color:#FEF08A;padding:1px 4px;border-radius:3px;">{seg_b}</span>')
         elif tag == "delete":
             if seg_a:
-                out_a.append(f'<span style="background:#FECACA;color:#991B1B;padding:1px 3px;border-radius:3px;">{seg_a}</span>')
+                out_a.append(f'<span style="background:#7F1D1D;color:#FECACA;padding:1px 4px;border-radius:3px;">{seg_a}</span>')
         elif tag == "insert":
             if seg_b:
-                out_b.append(f'<span style="background:#BBF7D0;color:#166534;padding:1px 3px;border-radius:3px;">{seg_b}</span>')
+                out_b.append(f'<span style="background:#14532D;color:#BBF7D0;padding:1px 4px;border-radius:3px;">{seg_b}</span>')
     return (
-        f'<div dir="rtl" style="font-size:14px;line-height:1.7;">{" ".join(out_a) or "<i>(empty)</i>"}</div>',
-        f'<div dir="rtl" style="font-size:14px;line-height:1.7;">{" ".join(out_b) or "<i>(empty)</i>"}</div>',
+        f'<div dir="rtl" style="font-size:14px;line-height:1.7;color:#F1F5F9;">{" ".join(out_a) or "<i>(empty)</i>"}</div>',
+        f'<div dir="rtl" style="font-size:14px;line-height:1.7;color:#F1F5F9;">{" ".join(out_b) or "<i>(empty)</i>"}</div>',
     )
 
 

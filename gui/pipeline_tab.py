@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDoubleSpinBox,
     QFileDialog,
+    QFrame,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
@@ -22,6 +23,7 @@ from PySide6.QtWidgets import (
 )
 
 import env_manager
+from gui.theme import set_prop
 from gui.workers import SubprocessWorker
 from project_state import discover_videos
 
@@ -31,9 +33,11 @@ class PipelineTab(QWidget):
 
     project_ready = Signal(str)  # emits selected/created video folder path
 
-    def __init__(self, get_hf_token_cb=None, parent=None) -> None:
+    def __init__(self, get_env_info_cb=None, get_device_cb=None, parent=None) -> None:
         super().__init__(parent)
-        self._get_hf_token = get_hf_token_cb or (lambda: "")
+        self._get_env_info = get_env_info_cb or env_manager.check_environment
+        self._get_device = get_device_cb or (lambda: "cuda")
+        self._env_info: dict = {}
         self._worker: Optional[SubprocessWorker] = None
         self._build_ui()
         self.refresh_videos()
@@ -60,6 +64,7 @@ class PipelineTab(QWidget):
         browse_row = QHBoxLayout()
         self.btn_browse = QPushButton("Browse...")
         self.btn_open_tab = QPushButton("Open in Review / Spectrogram")
+        set_prop(self.btn_open_tab, "variant", "primary")
         self.btn_browse.clicked.connect(self._browse_folder)
         self.btn_open_tab.clicked.connect(self._emit_selected)
         browse_row.addWidget(self.btn_browse)
@@ -67,8 +72,8 @@ class PipelineTab(QWidget):
         src_lay.addLayout(browse_row, 1, 2)
         root.addWidget(src_box)
 
-        # Pipeline Options (4 GB VRAM safe defaults)
-        opt_box = QGroupBox("Pipeline Parameters (Steps 5 & 6 Defaults Tuned for 4 GB GTX 1650 Ti)")
+        # Pipeline Options + Compute Device + VRAM Check
+        opt_box = QGroupBox("Pipeline Parameters (Steps 5 && 6)")
         opt_lay = QGridLayout(opt_box)
 
         opt_lay.addWidget(QLabel("SNR Threshold (dB):"), 0, 0)
@@ -115,18 +120,47 @@ class PipelineTab(QWidget):
         self.spn_bs.setRange(1, 32)
         self.spn_bs.setValue(1)
         opt_lay.addWidget(self.spn_bs, 3, 1)
+
+        opt_lay.addWidget(QLabel("Run Device:"), 3, 2)
+        self.cmb_device = QComboBox()
+        self.cmb_device.addItem("GPU (CUDA)", "cuda")
+        self.cmb_device.addItem("CPU", "cpu")
+        opt_lay.addWidget(self.cmb_device, 3, 3)
+
+        self.lbl_hw_detected = QLabel("Hardware: probing...")
+        set_prop(self.lbl_hw_detected, "muted", "true")
+        opt_lay.addWidget(self.lbl_hw_detected, 3, 4, 1, 2)
+
+        # Live VRAM Check Banner
+        self.vram_frame = QFrame()
+        set_prop(self.vram_frame, "alert", "info")
+        vf_lay = QVBoxLayout(self.vram_frame)
+        vf_lay.setContentsMargins(10, 6, 10, 6)
+        self.lbl_vram_check = QLabel("Evaluating VRAM and compute device...")
+        self.lbl_vram_check.setWordWrap(True)
+        vf_lay.addWidget(self.lbl_vram_check)
+        opt_lay.addWidget(self.vram_frame, 4, 0, 1, 6)
+
+        self.cmb_device.currentIndexChanged.connect(self._update_vram_banner)
+        self.txt_model_a.textChanged.connect(self._update_vram_banner)
+        self.txt_model_b.textChanged.connect(self._update_vram_banner)
+        self.spn_bs.valueChanged.connect(self._update_vram_banner)
+        self.chk_4bit.toggled.connect(self._update_vram_banner)
+
         root.addWidget(opt_box)
 
         # Execution controls
         run_box = QGroupBox("Run Pipeline")
         run_lay = QHBoxLayout(run_box)
         self.btn_run_all = QPushButton("Run Full Pipeline (Steps 1 -> 6)")
+        set_prop(self.btn_run_all, "variant", "primary")
         self.btn_run_2 = QPushButton("Step 2: Audio")
         self.btn_run_3 = QPushButton("Step 3: Regions")
         self.btn_run_4 = QPushButton("Step 4: Segment")
         self.btn_run_5 = QPushButton("Step 5: SNR")
         self.btn_run_6 = QPushButton("Step 6: Dual ASR")
         self.btn_cancel = QPushButton("Cancel")
+        set_prop(self.btn_cancel, "variant", "danger")
         self.btn_cancel.setEnabled(False)
 
         self.btn_run_all.clicked.connect(self._run_all_from_input)
@@ -148,10 +182,47 @@ class PipelineTab(QWidget):
         log_box = QGroupBox("Pipeline Output")
         log_lay = QVBoxLayout(log_box)
         self.log_view = QPlainTextEdit()
+        set_prop(self.log_view, "console", "true")
         self.log_view.setReadOnly(True)
         self.log_view.setMaximumBlockCount(4000)
         log_lay.addWidget(self.log_view)
         root.addWidget(log_box, 1)
+
+    def selected_device(self) -> str:
+        return str(self.cmb_device.currentData() or "cpu")
+
+    def sync_environment(self, env_info: Optional[dict] = None, device_mode: Optional[str] = None) -> None:
+        if env_info is not None:
+            self._env_info = env_info
+        elif not self._env_info:
+            self._env_info = self._get_env_info()
+
+        gpu = self._env_info.get("gpu", {"has_nvidia": False, "name": "None", "vram_mb": 0})
+        vram_str = f"{gpu['vram_mb']} MB" if gpu.get("vram_mb", 0) > 0 else "CPU"
+        self.lbl_hw_detected.setText(f"Detected: {gpu['name']} ({vram_str})")
+
+        if device_mode in ("cuda", "cpu"):
+            idx = self.cmb_device.findData(device_mode)
+            if idx >= 0:
+                self.cmb_device.blockSignals(True)
+                self.cmb_device.setCurrentIndex(idx)
+                self.cmb_device.blockSignals(False)
+        self._update_vram_banner()
+
+    def _update_vram_banner(self) -> None:
+        if not self._env_info:
+            self._env_info = self._get_env_info()
+        gpu = self._env_info.get("gpu", {"has_nvidia": False, "name": "None", "vram_mb": 0})
+        vram = env_manager.assess_vram(
+            gpu=gpu,
+            compute_mode=self.selected_device(),
+            model_a=self.txt_model_a.text().strip(),
+            model_b=self.txt_model_b.text().strip(),
+            batch_size=self.spn_bs.value(),
+            load_in_4bit=self.chk_4bit.isChecked(),
+        )
+        set_prop(self.vram_frame, "alert", vram["level"])
+        self.lbl_vram_check.setText(f"<b>{vram['title']}:</b> {vram['message']}")
 
     def refresh_videos(self, select_dir: Optional[str] = None) -> None:
         data_root = env_manager.get_app_root() / "data"
@@ -211,17 +282,38 @@ class PipelineTab(QWidget):
             QMessageBox.warning(self, "No Video Selected", "Download a video or select an existing video folder first.")
             return
 
+        dev = self.selected_device()
+        if dev == "cuda" and any(s in steps for s in (3, 5, 6)):
+            env_info = self._env_info or self._get_env_info()
+            vram = env_manager.assess_vram(
+                gpu=env_info.get("gpu", {}),
+                compute_mode=dev,
+                model_a=self.txt_model_a.text().strip(),
+                model_b=self.txt_model_b.text().strip(),
+                batch_size=self.spn_bs.value(),
+                load_in_4bit=self.chk_4bit.isChecked(),
+            )
+            if vram["level"] == "error":
+                ans = QMessageBox.warning(
+                    self,
+                    vram["title"],
+                    f"{vram['message']}\n\nContinue anyway?",
+                    QMessageBox.Yes | QMessageBox.No,
+                )
+                if ans != QMessageBox.Yes:
+                    return
+
         sroot = env_manager.get_script_root()
         data_root = env_manager.get_app_root() / "data"
         marker = str(env_manager.get_app_root() / ".last_pipeline_dir.txt")
 
-        # Run selected steps cleanly in one sequential .venv python invocation so Step 1 resolves vdir -> Steps 2-6
         cfg = {
             "steps": steps,
             "url": url,
             "out_root": str(data_root),
             "vdir": str(vdir or ""),
             "marker": marker,
+            "device": dev,
             "snr_thr": float(self.spn_snr_thr.value()),
             "use_squim": self.chk_squim.isChecked(),
             "model_a": self.txt_model_a.text().strip(),
@@ -254,7 +346,7 @@ class PipelineTab(QWidget):
             "if 3 in cfg['steps']:\n"
             "    import regions\n"
             "    print('=== STEP 3: Region Labelling ===', flush=True)\n"
-            "    regions.run(wav)\n"
+            "    regions.run(wav, device=cfg['device'])\n"
             "if 4 in cfg['steps']:\n"
             "    import segment\n"
             "    print('=== STEP 4: Pause Segmentation ===', flush=True)\n"
@@ -262,20 +354,20 @@ class PipelineTab(QWidget):
             "if 5 in cfg['steps']:\n"
             "    import snr\n"
             "    print('=== STEP 5: SNR Estimation ===', flush=True)\n"
-            "    snr.run(wav, threshold_db=cfg['snr_thr'], use_squim=cfg['use_squim'])\n"
+            "    snr.run(wav, threshold_db=cfg['snr_thr'], use_squim=cfg['use_squim'], device=cfg['device'])\n"
             "if 6 in cfg['steps']:\n"
             "    import asr\n"
             "    print('=== STEP 6: Dual ASR & Dialect Tagging ===', flush=True)\n"
             "    asr.run(wav, model_a=cfg['model_a'], model_b=cfg['model_b'], "
             "run_dialect=cfg['run_dialect'], cer_agree=cfg['cer_agree'], "
             "word_diff_review=cfg['wdiff'], batch_size=cfg['batch_size'], "
-            "load_in_4bit=cfg['load_in_4bit'], export_txt=False)\n"
+            "load_in_4bit=cfg['load_in_4bit'], device=cfg['device'], export_txt=False)\n"
             "print('PIPELINE FINISHED:', vdir, flush=True)\n"
         )
 
         self.log_view.clear()
         self._set_busy(True)
-        env = env_manager.build_pipeline_env(hf_token=self._get_hf_token())
+        env = env_manager.build_pipeline_env()
         self._worker = SubprocessWorker(
             commands=[[str(py), "-u", "-c", runner_code]],
             cwd=str(sroot),

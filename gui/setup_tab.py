@@ -1,16 +1,19 @@
-# gui/setup_tab.py -- In-GUI .venv, CUDA/PyTorch, ffmpeg, Python deps, and Model Cache Manager
-from pathlib import Path
-from typing import Optional
+# gui/setup_tab.py -- In-GUI .venv, Compute Mode (CPU/GPU + CUDA), VRAM Check, ffmpeg & Model Caches
+from typing import Dict, Optional
 from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
+    QButtonGroup,
+    QComboBox,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
     QLabel,
-    QLineEdit,
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QRadioButton,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -18,18 +21,22 @@ from PySide6.QtWidgets import (
 )
 
 import env_manager
+from gui.theme import set_prop
 from gui.workers import SubprocessWorker
 
 
 class SetupTab(QWidget):
-    """GUI manager for .venv setup, ffmpeg shim, pip dependency groups, and model downloads."""
+    """GUI manager for .venv setup, CPU/GPU CUDA choice, VRAM check, ffmpeg shim, and models."""
 
     environment_changed = Signal(dict)
+    compute_mode_changed = Signal(str)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         self._worker: Optional[SubprocessWorker] = None
         self._env_info: dict = {}
+        self._mode_initialized = False
+        self._model_chips: Dict[str, QLabel] = {}
         self._build_ui()
         self.refresh_status()
 
@@ -37,22 +44,120 @@ class SetupTab(QWidget):
         root = QVBoxLayout(self)
         root.setSpacing(10)
 
-        # System summary box
-        sys_box = QGroupBox("System & Runtime Environment")
+        # Card 1: System & Runtime Environment + CPU/GPU + CUDA + VRAM Check
+        sys_box = QGroupBox("System && Runtime Environment")
         sys_lay = QVBoxLayout(sys_box)
-        self.lbl_venv = QLabel("Virtual Env (.venv): checking...")
-        self.lbl_gpu = QLabel("GPU / CUDA: checking...")
-        self.lbl_ffmpeg = QLabel("FFmpeg: checking...")
-        sys_lay.addWidget(self.lbl_venv)
-        sys_lay.addWidget(self.lbl_gpu)
-        sys_lay.addWidget(self.lbl_ffmpeg)
+        sys_lay.setSpacing(8)
 
+        cards_row = QHBoxLayout()
+        cards_row.setSpacing(8)
+
+        # Card 1a: .venv
+        venv_card = QFrame()
+        set_prop(venv_card, "subcard", "true")
+        vc_lay = QVBoxLayout(venv_card)
+        vc_lay.setContentsMargins(10, 8, 10, 8)
+        v_top = QHBoxLayout()
+        v_lbl = QLabel("<b>Virtual Env (.venv):</b>")
+        self.lbl_venv_badge = QLabel("checking...")
+        v_top.addWidget(v_lbl)
+        v_top.addWidget(self.lbl_venv_badge)
+        v_top.addStretch(1)
+        vc_lay.addLayout(v_top)
+        self.lbl_venv_path = QLabel("")
+        set_prop(self.lbl_venv_path, "muted", "true")
+        self.lbl_venv_path.setWordWrap(True)
+        vc_lay.addWidget(self.lbl_venv_path)
+        cards_row.addWidget(venv_card, 1)
+
+        # Card 1b: Dynamic GPU / CUDA status
+        gpu_card = QFrame()
+        set_prop(gpu_card, "subcard", "true")
+        gc_lay = QVBoxLayout(gpu_card)
+        gc_lay.setContentsMargins(10, 8, 10, 8)
+        g_top = QHBoxLayout()
+        g_lbl = QLabel("<b>GPU / CUDA:</b>")
+        self.lbl_cuda_badge = QLabel("checking...")
+        g_top.addWidget(g_lbl)
+        g_top.addWidget(self.lbl_cuda_badge)
+        g_top.addStretch(1)
+        gc_lay.addLayout(g_top)
+        self.lbl_gpu_detail = QLabel("Discovering GPU hardware...")
+        set_prop(self.lbl_gpu_detail, "muted", "true")
+        self.lbl_gpu_detail.setWordWrap(True)
+        gc_lay.addWidget(self.lbl_gpu_detail)
+        cards_row.addWidget(gpu_card, 1)
+
+        # Card 1c: FFmpeg
+        ff_card = QFrame()
+        set_prop(ff_card, "subcard", "true")
+        fc_lay = QVBoxLayout(ff_card)
+        fc_lay.setContentsMargins(10, 8, 10, 8)
+        f_top = QHBoxLayout()
+        f_lbl = QLabel("<b>FFmpeg:</b>")
+        self.lbl_ff_badge = QLabel("checking...")
+        f_top.addWidget(f_lbl)
+        f_top.addWidget(self.lbl_ff_badge)
+        f_top.addStretch(1)
+        fc_lay.addLayout(f_top)
+        self.lbl_ff_path = QLabel("")
+        set_prop(self.lbl_ff_path, "muted", "true")
+        self.lbl_ff_path.setWordWrap(True)
+        fc_lay.addWidget(self.lbl_ff_path)
+        cards_row.addWidget(ff_card, 1)
+
+        sys_lay.addLayout(cards_row)
+
+        # Compute Device Selector + CUDA PyTorch Downloader
+        mode_card = QFrame()
+        set_prop(mode_card, "subcard", "true")
+        mode_lay = QHBoxLayout(mode_card)
+        mode_lay.setContentsMargins(10, 8, 10, 8)
+        mode_lay.addWidget(QLabel("<b>Compute Mode:</b>"))
+
+        self.rb_gpu = QRadioButton("GPU (CUDA)")
+        self.rb_cpu = QRadioButton("CPU Only")
+        self._mode_group = QButtonGroup(self)
+        self._mode_group.addButton(self.rb_gpu)
+        self._mode_group.addButton(self.rb_cpu)
+        self.rb_gpu.toggled.connect(self._on_compute_mode_toggled)
+        mode_lay.addWidget(self.rb_gpu)
+        mode_lay.addWidget(self.rb_cpu)
+
+        mode_lay.addSpacing(14)
+        self.lbl_cuda_wheel = QLabel("CUDA Wheel:")
+        set_prop(self.lbl_cuda_wheel, "muted", "true")
+        self.cmb_cuda = QComboBox()
+        for tag, label in env_manager.CUDA_WHEEL_OPTIONS:
+            self.cmb_cuda.addItem(label, tag)
+        self.btn_install_torch = QPushButton("Download / Switch PyTorch")
+        set_prop(self.btn_install_torch, "variant", "primary")
+        self.btn_install_torch.clicked.connect(lambda: self._install_group("pytorch"))
+        mode_lay.addWidget(self.lbl_cuda_wheel)
+        mode_lay.addWidget(self.cmb_cuda)
+        mode_lay.addWidget(self.btn_install_torch)
+        mode_lay.addStretch(1)
+        sys_lay.addWidget(mode_card)
+
+        # VRAM Check Banner
+        self.vram_frame = QFrame()
+        set_prop(self.vram_frame, "alert", "info")
+        vf_lay = QVBoxLayout(self.vram_frame)
+        vf_lay.setContentsMargins(10, 7, 10, 7)
+        self.lbl_vram_banner = QLabel("Checking GPU VRAM requirements...")
+        self.lbl_vram_banner.setWordWrap(True)
+        vf_lay.addWidget(self.lbl_vram_banner)
+        sys_lay.addWidget(self.vram_frame)
+
+        # Main action buttons
         btn_row = QHBoxLayout()
         self.btn_refresh = QPushButton("Refresh Status")
         self.btn_create_venv = QPushButton("1. Create / Repair .venv")
         self.btn_install_all = QPushButton("2. Install All Missing Dependencies")
+        set_prop(self.btn_install_all, "variant", "primary")
         self.btn_ffmpeg_shim = QPushButton("Link imageio-ffmpeg Shim")
         self.btn_cancel = QPushButton("Cancel Task")
+        set_prop(self.btn_cancel, "variant", "danger")
         self.btn_cancel.setEnabled(False)
 
         self.btn_refresh.clicked.connect(self.refresh_status)
@@ -66,53 +171,80 @@ class SetupTab(QWidget):
         sys_lay.addLayout(btn_row)
         root.addWidget(sys_box)
 
-        # Dependency groups table
+        # Card 2: Dependency groups table
         dep_box = QGroupBox("Python Dependency Groups (installed into .venv)")
         dep_lay = QVBoxLayout(dep_box)
         self.dep_table = QTableWidget(0, 4)
         self.dep_table.setHorizontalHeaderLabels(["Group", "Status", "Missing Modules", "Action"])
+        self.dep_table.verticalHeader().setVisible(False)
+        self.dep_table.setAlternatingRowColors(True)
+        self.dep_table.setShowGrid(False)
         self.dep_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
         self.dep_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
         self.dep_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
         self.dep_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeToContents)
         self.dep_table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.dep_table.setSelectionMode(QTableWidget.NoSelection)
+        self.dep_table.setMinimumHeight(205)
         dep_lay.addWidget(self.dep_table)
         root.addWidget(dep_box)
 
-        # Model caches & HF Token
-        mod_box = QGroupBox("Model Checkpoints & Hugging Face Access")
+        # Card 3: Model caches (all default models are open / non-gated)
+        mod_box = QGroupBox("Model Checkpoints (All Open / Non-Gated)")
         mod_lay = QVBoxLayout(mod_box)
-        self.lbl_models = QLabel("Model caches: checking...")
-        self.lbl_models.setWordWrap(True)
-        mod_lay.addWidget(self.lbl_models)
-
-        hf_row = QHBoxLayout()
-        hf_row.addWidget(QLabel("Optional HF Token (only needed for gated models):"))
-        self.txt_hf_token = QLineEdit()
-        self.txt_hf_token.setEchoMode(QLineEdit.Password)
-        self.txt_hf_token.setPlaceholderText("hf_... (optional; defaults use non-gated Cohere INT4 & Audar Flash)")
-        hf_row.addWidget(self.txt_hf_token, 1)
+        chips_row = QHBoxLayout()
+        chips_row.setSpacing(6)
+        for key in ("panns", "silero_vad", "cohere_int4", "audar_flash", "nadi_dialect"):
+            chip = QLabel(f"{key}: not cached")
+            set_prop(chip, "chip", "missing")
+            self._model_chips[key] = chip
+            chips_row.addWidget(chip)
+        chips_row.addStretch(1)
         self.btn_prefetch_models = QPushButton("3. Pre-download All Models (~3.6 GB)")
+        set_prop(self.btn_prefetch_models, "variant", "primary")
         self.btn_prefetch_models.clicked.connect(self._prefetch_models)
-        hf_row.addWidget(self.btn_prefetch_models)
-        mod_lay.addLayout(hf_row)
+        chips_row.addWidget(self.btn_prefetch_models)
+        mod_lay.addLayout(chips_row)
         root.addWidget(mod_box)
 
-        # Streaming log console
-        log_box = QGroupBox("Installer & Diagnostic Output")
+        # Card 4: Streaming log console
+        log_box = QGroupBox("Installer && Diagnostic Output")
         log_lay = QVBoxLayout(log_box)
         self.log_view = QPlainTextEdit()
+        set_prop(self.log_view, "console", "true")
         self.log_view.setReadOnly(True)
         self.log_view.setMaximumBlockCount(4000)
+        self.log_view.setMinimumHeight(115)
         log_lay.addWidget(self.log_view)
         root.addWidget(log_box, 1)
 
-    def hf_token(self) -> str:
-        return self.txt_hf_token.text().strip()
-
     def env_info(self) -> dict:
         return self._env_info
+
+    def selected_device(self) -> str:
+        return "cuda" if self.rb_gpu.isChecked() else "cpu"
+
+    def selected_cuda_tag(self) -> str:
+        if self.rb_gpu.isChecked():
+            return str(self.cmb_cuda.currentData() or "cu124")
+        return "cpu"
+
+    def _on_compute_mode_toggled(self) -> None:
+        is_gpu = self.rb_gpu.isChecked()
+        self.lbl_cuda_wheel.setVisible(is_gpu)
+        self.cmb_cuda.setVisible(is_gpu)
+        self.cmb_cuda.setEnabled(is_gpu)
+        self.btn_install_torch.setText(
+            "Download PyTorch (CUDA)" if is_gpu else "Download PyTorch (CPU)"
+        )
+        self._update_vram_banner()
+        self.compute_mode_changed.emit(self.selected_device())
+
+    def _update_vram_banner(self) -> None:
+        gpu = self._env_info.get("gpu", {"has_nvidia": False, "name": "None", "vram_mb": 0})
+        res = env_manager.assess_vram(gpu, self.selected_device())
+        set_prop(self.vram_frame, "alert", res["level"])
+        self.lbl_vram_banner.setText(f"<b>{res['title']}:</b> {res['message']}")
 
     def _append_log(self, line: str) -> None:
         self.log_view.appendPlainText(line)
@@ -122,8 +254,12 @@ class SetupTab(QWidget):
             self.btn_refresh,
             self.btn_create_venv,
             self.btn_install_all,
+            self.btn_install_torch,
             self.btn_ffmpeg_shim,
             self.btn_prefetch_models,
+            self.rb_gpu,
+            self.rb_cpu,
+            self.cmb_cuda,
         ):
             b.setEnabled(not busy)
         self.btn_cancel.setEnabled(busy)
@@ -133,35 +269,72 @@ class SetupTab(QWidget):
         self._env_info = info
 
         v_ok = info["venv_exists"]
-        self.lbl_venv.setText(
-            f"Virtual Env (.venv): {'READY' if v_ok else 'MISSING'}  ({info['venv_dir']})"
+        self.lbl_venv_badge.setText("READY" if v_ok else "MISSING")
+        self.lbl_venv_badge.setStyleSheet(
+            f"font-weight:700;color:{'#4ADE80' if v_ok else '#F87171'};"
         )
+        self.lbl_venv_path.setText(info["venv_dir"])
+
         gpu = info["gpu"]
-        cuda_str = "PyTorch CUDA active" if info["torch_cuda_ready"] else "PyTorch CUDA not ready"
-        self.lbl_gpu.setText(
-            f"GPU: {gpu['name']} ({gpu['vram_mb']} MB VRAM) | {cuda_str}"
-        )
+        if info["torch_cuda_ready"]:
+            cuda_badge = "PyTorch CUDA active"
+            cuda_col = "#4ADE80"
+        elif gpu["has_nvidia"]:
+            cuda_badge = "PyTorch CUDA not ready"
+            cuda_col = "#FBBF24"
+        else:
+            cuda_badge = "CPU only"
+            cuda_col = "#94A3B8"
+        self.lbl_cuda_badge.setText(cuda_badge)
+        self.lbl_cuda_badge.setStyleSheet(f"font-weight:700;color:{cuda_col};")
+        vram_txt = f"{gpu['vram_mb']} MB VRAM" if gpu["vram_mb"] > 0 else "CPU"
+        self.lbl_gpu_detail.setText(f"{gpu['name']} ({vram_txt})")
+
         ff = info["ffmpeg"]
-        self.lbl_ffmpeg.setText(
-            f"FFmpeg: {'READY (' + ff['source'] + ')' if ff['found'] else 'MISSING'}  {ff['path']}"
+        ff_ok = bool(ff["found"])
+        self.lbl_ff_badge.setText(f"READY ({ff['source']})" if ff_ok else "MISSING")
+        self.lbl_ff_badge.setStyleSheet(
+            f"font-weight:700;color:{'#4ADE80' if ff_ok else '#F87171'};"
         )
+        self.lbl_ff_path.setText(ff["path"] or "Install 'Core' dependency group or system ffmpeg")
+
+        if not self._mode_initialized:
+            self._mode_initialized = True
+            self.rb_gpu.blockSignals(True)
+            self.rb_cpu.blockSignals(True)
+            self.rb_gpu.setChecked(bool(gpu["has_nvidia"]))
+            self.rb_cpu.setChecked(not bool(gpu["has_nvidia"]))
+            self.rb_gpu.blockSignals(False)
+            self.rb_cpu.blockSignals(False)
+            self._on_compute_mode_toggled()
+        else:
+            self._update_vram_banner()
 
         groups = info["groups"]
         self.dep_table.setRowCount(len(groups))
         for row_idx, (gk, ginfo) in enumerate(groups.items()):
+            self.dep_table.setRowHeight(row_idx, 34)
             self.dep_table.setItem(row_idx, 0, QTableWidgetItem(ginfo["title"]))
             status_item = QTableWidgetItem("READY" if ginfo["ready"] else "MISSING")
-            status_item.setForeground(Qt.darkGreen if ginfo["ready"] else Qt.red)
+            status_item.setForeground(QColor("#4ADE80" if ginfo["ready"] else "#F87171"))
+            fnt = status_item.font()
+            fnt.setBold(True)
+            status_item.setFont(fnt)
             self.dep_table.setItem(row_idx, 1, status_item)
             miss_txt = "-" if not ginfo["missing"] else ", ".join(ginfo["missing"])
             self.dep_table.setItem(row_idx, 2, QTableWidgetItem(miss_txt))
 
             btn = QPushButton("Reinstall" if ginfo["ready"] else "Install")
+            if not ginfo["ready"]:
+                set_prop(btn, "variant", "primary")
             btn.clicked.connect(lambda _=False, key=gk: self._install_group(key))
             self.dep_table.setCellWidget(row_idx, 3, btn)
 
-        m_tags = [f"{k}: {'cached' if ok else 'not cached'}" for k, ok in info["models"].items()]
-        self.lbl_models.setText("Local Model Caches: " + " | ".join(m_tags))
+        for key, chip in self._model_chips.items():
+            ok = bool(info["models"].get(key, False))
+            chip.setText(f"{key}: {'cached' if ok else 'not cached'}")
+            set_prop(chip, "chip", "cached" if ok else "missing")
+
         self.environment_changed.emit(info)
 
     def _run_commands(self, commands, post_hook=None) -> None:
@@ -169,7 +342,7 @@ class SetupTab(QWidget):
             QMessageBox.information(self, "Busy", "Another setup task is currently running.")
             return
         self._set_busy(True)
-        env = env_manager.build_pipeline_env(hf_token=self.hf_token())
+        env = env_manager.build_pipeline_env()
         self._worker = SubprocessWorker(
             commands=commands,
             cwd=str(env_manager.get_script_root()),
@@ -209,7 +382,7 @@ class SetupTab(QWidget):
         if not env_manager.venv_python().is_file():
             QMessageBox.information(self, "Create .venv First", "Click '1. Create / Repair .venv' first.")
             return
-        cuda_tag = self._env_info.get("gpu", {}).get("recommended_cuda", "cpu")
+        cuda_tag = self.selected_cuda_tag()
         cmd = env_manager.build_install_command(group_key, cuda_tag=cuda_tag)
         hook = env_manager.ensure_ffmpeg_shim if group_key == "core" else None
         self._run_commands([cmd], post_hook=hook)
@@ -226,7 +399,7 @@ class SetupTab(QWidget):
             cmds.append([base_py, "-m", "venv", str(vd)])
             cmds.append([str(py), "-m", "pip", "install", "--upgrade", "pip", "setuptools", "wheel"])
 
-        cuda_tag = self._env_info.get("gpu", {}).get("recommended_cuda", "cpu")
+        cuda_tag = self.selected_cuda_tag()
         groups = self._env_info.get("groups", {})
         for gk in env_manager.DEPENDENCY_GROUPS:
             if not py.is_file() or not groups.get(gk, {}).get("ready", False):
@@ -247,7 +420,7 @@ class SetupTab(QWidget):
             QMessageBox.warning(
                 self,
                 "FFmpeg Not Found",
-                "Install the 'Core Audio, Plotting & yt-dlp' group first (includes imageio-ffmpeg) or install ffmpeg on system PATH.",
+                "Install the 'Core Audio, Plotting and yt-dlp' group first (includes imageio-ffmpeg) or install ffmpeg on system PATH.",
             )
 
     def _prefetch_models(self) -> None:

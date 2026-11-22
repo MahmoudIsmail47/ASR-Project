@@ -1,6 +1,5 @@
 # gui/review_tab.py -- Step 8 Human Review, Audio Playback, Overrides & Step 7 Export
 import json
-from pathlib import Path
 from typing import List, Optional
 from PySide6.QtCore import Qt, QUrl, Signal
 from PySide6.QtGui import QColor, QKeySequence, QShortcut
@@ -10,6 +9,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QDoubleSpinBox,
+    QFrame,
     QGridLayout,
     QGroupBox,
     QHBoxLayout,
@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
 )
 
 import env_manager
+from gui.theme import set_prop
 from gui.workers import SubprocessWorker
 from project_state import (
     CorpusProject,
@@ -63,16 +64,24 @@ class SummaryAuditDialog(QDialog):
             f"<p><b>Total Human Overrides Logged:</b> {stats['human_changes_count']} | "
             f"<b>Review Time:</b> {stats['review_minutes']} min ({stats['review_min_per_hour']} min / hour of audio)</p>"
         )
+        summary_card = QFrame()
+        set_prop(summary_card, "subcard", "true")
+        sc_lay = QVBoxLayout(summary_card)
+        sc_lay.setContentsMargins(10, 8, 10, 8)
         lbl = QLabel(summary_html)
         lbl.setWordWrap(True)
-        lay.addWidget(lbl)
+        sc_lay.addWidget(lbl)
+        lay.addWidget(summary_card)
 
         logs = project.read_audit_log()
         tbl = QTableWidget(len(logs), 6)
         tbl.setHorizontalHeaderLabels(["Timestamp", "Annotator", "Target", "Action", "Old", "New"])
+        tbl.verticalHeader().setVisible(False)
+        tbl.setAlternatingRowColors(True)
         tbl.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         tbl.setEditTriggers(QTableWidget.NoEditTriggers)
         for i, entry in enumerate(reversed(logs)):
+            tbl.setRowHeight(i, 28)
             tbl.setItem(i, 0, QTableWidgetItem(str(entry.get("ts", ""))))
             tbl.setItem(i, 1, QTableWidgetItem(str(entry.get("annotator", ""))))
             tbl.setItem(i, 2, QTableWidgetItem(f"{entry.get('target_type')}:{entry.get('target_id')}"))
@@ -91,9 +100,9 @@ class ReviewTab(QWidget):
 
     project_modified = Signal()
 
-    def __init__(self, get_hf_token_cb=None, parent=None) -> None:
+    def __init__(self, get_device_cb=None, parent=None) -> None:
         super().__init__(parent)
-        self._get_hf_token = get_hf_token_cb or (lambda: "")
+        self._get_device = get_device_cb or (lambda: "cuda")
         self.project: Optional[CorpusProject] = None
         self._filtered_items: List[dict] = []
         self._current_id: Optional[str] = None
@@ -111,7 +120,13 @@ class ReviewTab(QWidget):
         root = QVBoxLayout(self)
         root.setSpacing(8)
 
-        # Filter & progress bar
+        # Filter & progress card
+        flt_card = QFrame()
+        set_prop(flt_card, "card", "true")
+        fc_lay = QVBoxLayout(flt_card)
+        fc_lay.setContentsMargins(10, 8, 10, 8)
+        fc_lay.setSpacing(6)
+
         flt = QHBoxLayout()
         flt.addWidget(QLabel("Status:"))
         self.cmb_status = QComboBox()
@@ -136,10 +151,12 @@ class ReviewTab(QWidget):
         self.chk_forced.toggled.connect(self.refresh_table)
         self.chk_snr_dis.toggled.connect(self.refresh_table)
         self.txt_search.textChanged.connect(self.refresh_table)
-        root.addLayout(flt)
+        fc_lay.addLayout(flt)
 
         self.lbl_progress = QLabel("No video loaded.")
-        root.addWidget(self.lbl_progress)
+        set_prop(self.lbl_progress, "muted", "true")
+        fc_lay.addWidget(self.lbl_progress)
+        root.addWidget(flt_card)
 
         # Main horizontal splitter
         split = QSplitter(Qt.Horizontal)
@@ -147,6 +164,9 @@ class ReviewTab(QWidget):
         # Left: Segment list
         self.table = QTableWidget(0, 8)
         self.table.setHorizontalHeaderLabels(["Start", "End", "Dur", "Label", "SNR", "Status", "Dialect", "Flags"])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setAlternatingRowColors(True)
+        self.table.setShowGrid(False)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
         self.table.horizontalHeader().setSectionResizeMode(5, QHeaderView.Stretch)
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
@@ -158,11 +178,14 @@ class ReviewTab(QWidget):
         # Right: Audio playback, overrides, and Arabic transcript editor
         right = QWidget()
         rlay = QVBoxLayout(right)
+        rlay.setContentsMargins(4, 0, 0, 0)
+        rlay.setSpacing(8)
 
         # Playback controls
-        play_box = QGroupBox("Audio Listening (Full Segment & Cut-Point Checks)")
+        play_box = QGroupBox("Audio Listening (Full Segment && Cut-Point Checks)")
         play_lay = QHBoxLayout(play_box)
         self.btn_play = QPushButton("Play Segment (Space)")
+        set_prop(self.btn_play, "variant", "primary")
         self.btn_stop = QPushButton("Stop")
         self.btn_cut_start = QPushButton("Start Cut (+/-1.5s)")
         self.btn_cut_end = QPushButton("End Cut (+/-1.5s)")
@@ -175,7 +198,7 @@ class ReviewTab(QWidget):
         rlay.addWidget(play_box)
 
         # Segment Geometry & Metadata Overrides
-        meta_box = QGroupBox("Boundaries, Label, SNR & Dialect Overrides")
+        meta_box = QGroupBox("Boundaries, Label, SNR && Dialect Overrides")
         meta_lay = QGridLayout(meta_box)
 
         meta_lay.addWidget(QLabel("Start (s):"), 0, 0)
@@ -202,6 +225,7 @@ class ReviewTab(QWidget):
         self.btn_split = QPushButton("Split")
         self.btn_merge = QPushButton("Merge Next")
         self.btn_del = QPushButton("Delete")
+        set_prop(self.btn_del, "variant", "danger")
         self.btn_add = QPushButton("Add New")
         self.btn_split.clicked.connect(self._split_segment)
         self.btn_merge.clicked.connect(self._merge_next)
@@ -233,6 +257,7 @@ class ReviewTab(QWidget):
         meta_lay.addLayout(snr_row, 2, 4)
 
         self.lbl_snr_detail = QLabel("SNR details: -")
+        set_prop(self.lbl_snr_detail, "muted", "true")
         meta_lay.addWidget(self.lbl_snr_detail, 3, 0, 1, 3)
 
         d_row = QHBoxLayout()
@@ -251,10 +276,11 @@ class ReviewTab(QWidget):
         rlay.addWidget(meta_box)
 
         # Dual ASR Comparison & Arabic Transcript Editor
-        asr_box = QGroupBox("Dual ASR Comparison (Word Diffs Highlighted) & Transcript Selection")
+        asr_box = QGroupBox("Dual ASR Comparison (Word Diffs Highlighted) && Transcript Selection")
         asr_lay = QVBoxLayout(asr_box)
 
         self.lbl_metrics = QLabel("WER: - | CER: - | Word Diff: - | Status: -")
+        set_prop(self.lbl_metrics, "muted", "true")
         asr_lay.addWidget(self.lbl_metrics)
 
         diff_row = QHBoxLayout()
@@ -274,8 +300,11 @@ class ReviewTab(QWidget):
 
         pick_row = QHBoxLayout()
         self.btn_pick_a = QPushButton("Choose A (Ctrl+1)")
+        set_prop(self.btn_pick_a, "variant", "primary")
         self.btn_pick_b = QPushButton("Choose B (Ctrl+2)")
+        set_prop(self.btn_pick_b, "variant", "primary")
         self.btn_diff = QPushButton("Mark Difficult (Ctrl+3)")
+        set_prop(self.btn_diff, "variant", "warning")
         self.btn_pick_a.clicked.connect(lambda: self._choose("pick_a"))
         self.btn_pick_b.clicked.connect(lambda: self._choose("pick_b"))
         self.btn_diff.clicked.connect(lambda: self._choose("difficult"))
@@ -291,6 +320,7 @@ class ReviewTab(QWidget):
 
         save_row = QHBoxLayout()
         self.btn_save_edit = QPushButton("Accept Custom Edit (Ctrl+Return)")
+        set_prop(self.btn_save_edit, "variant", "success")
         self.btn_save_edit.clicked.connect(lambda: self._choose("edit"))
         save_row.addWidget(self.btn_save_edit)
         save_row.addStretch(1)
@@ -301,8 +331,9 @@ class ReviewTab(QWidget):
         # Bottom Save / Summary / Export row
         bot = QHBoxLayout()
         self.btn_save_proj = QPushButton("Save Progress (Ctrl+S)")
-        self.btn_summary = QPushButton("Step 7 Summary & Audit Log")
-        self.btn_export = QPushButton("Export Final CSV & .txt Deliverables")
+        self.btn_summary = QPushButton("Step 7 Summary && Audit Log")
+        self.btn_export = QPushButton("Export Final CSV && .txt Deliverables")
+        set_prop(self.btn_export, "variant", "primary")
         self.btn_save_proj.clicked.connect(self._save_project)
         self.btn_summary.clicked.connect(self._show_summary)
         self.btn_export.clicked.connect(self._export_all)
@@ -366,6 +397,7 @@ class ReviewTab(QWidget):
         self.table.setRowCount(len(filtered))
         sel_row = -1
         for i, it in enumerate(filtered):
+            self.table.setRowHeight(i, 30)
             if it["item_id"] == self._current_id:
                 sel_row = i
             flags = []
@@ -391,11 +423,11 @@ class ReviewTab(QWidget):
                 cell = QTableWidgetItem(txt)
                 if col_i == 5:
                     if txt == "accepted":
-                        cell.setForeground(QColor("#15803D"))
+                        cell.setForeground(QColor("#4ADE80"))
                     elif txt == "needs_review":
-                        cell.setForeground(QColor("#B45309"))
+                        cell.setForeground(QColor("#FBBF24"))
                     elif txt == "difficult":
-                        cell.setForeground(QColor("#B91C1C"))
+                        cell.setForeground(QColor("#F87171"))
                 self.table.setItem(i, col_i, cell)
 
         if sel_row >= 0:
@@ -585,7 +617,6 @@ class ReviewTab(QWidget):
             return
         custom = self.txt_final.toPlainText() if mode == "edit" else ""
         self.project.choose_transcript(self._current_id, mode, custom_text=custom)
-        # Advance to next review item cleanly if user is filtering to pending/needs_review
         cur_id = self._current_id
         self.refresh_table()
         if self.project.find_item(cur_id):
@@ -606,11 +637,12 @@ class ReviewTab(QWidget):
         if not seg_wav.is_file():
             seg_wav = self.project.extract_preview_clip(it["start"], it["end"], tag="snr_tmp")
         sroot = env_manager.get_script_root()
+        dev = self._get_device()
         code = (
             f"import json, sys, soundfile as sf; sys.path.insert(0, {json.dumps(str(sroot))}); "
             "import snr; from silero_vad import load_silero_vad; "
             f"x, _ = sf.read({json.dumps(str(seg_wav))}, dtype='float32'); "
-            "sq, dev = snr.load_squim(); "
+            f"sq, dev = snr.load_squim({json.dumps(dev)}); "
             f"res = snr.score_segment(x, label={json.dumps(it['label'])}, vad=load_silero_vad(), squim_model=sq, device=dev); "
             "print('__JSON__:' + json.dumps(res))"
         )
@@ -630,15 +662,17 @@ class ReviewTab(QWidget):
         if not seg_wav.is_file():
             seg_wav = self.project.extract_preview_clip(it["start"], it["end"], tag="asr_tmp")
         sroot = env_manager.get_script_root()
+        dev = self._get_device()
         code = (
             f"import json, sys; sys.path.insert(0, {json.dumps(str(sroot))}); "
             "import asr; from dialect import Adi20DialectTagger; "
-            "ba = asr.create_backend(asr.DEFAULT_MODEL_A); ta = ba.transcribe_file(__import__('pathlib').Path("
+            f"dev = {json.dumps(dev)}; "
+            "ba = asr.create_backend(asr.DEFAULT_MODEL_A, device=dev); ta = ba.transcribe_file(__import__('pathlib').Path("
             f"{json.dumps(str(seg_wav))})); ba.unload(); "
-            "bb = asr.create_backend(asr.DEFAULT_MODEL_B); tb = bb.transcribe_file(__import__('pathlib').Path("
+            "bb = asr.create_backend(asr.DEFAULT_MODEL_B, device=dev); tb = bb.transcribe_file(__import__('pathlib').Path("
             f"{json.dumps(str(seg_wav))})); bb.unload(); "
             "comp = asr.compare_transcripts(ta, tb); "
-            "dt = Adi20DialectTagger(); dr = dt.predict_file("
+            "dt = Adi20DialectTagger(device=dev); dr = dt.predict_file("
             f"{json.dumps(str(seg_wav))}); dt.unload(); "
             "out = dict(asr_a=ta, asr_b=tb, **comp, **dr); "
             "print('__JSON__:' + json.dumps(out, ensure_ascii=False))"
@@ -649,7 +683,7 @@ class ReviewTab(QWidget):
         if self._worker is not None and self._worker.isRunning():
             return
         sroot = env_manager.get_script_root()
-        env = env_manager.build_pipeline_env(hf_token=self._get_hf_token())
+        env = env_manager.build_pipeline_env()
         lines: List[str] = []
         self._worker = SubprocessWorker(
             [[str(env_manager.venv_python()), "-c", code]],

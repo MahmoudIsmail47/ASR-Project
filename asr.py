@@ -27,7 +27,7 @@ P = dict(
     language_a="ar",
     language_b="Arabic",
     punctuation_a=True,
-    batch_size_b=1,              # 4 GB VRAM-safe default (GTX 1650 Ti); raise via --batch-size
+    batch_size_b=1,              # Low-VRAM-safe default (4 GB+); raise via --batch-size
     load_in_4bit=False,          # pass --load-in-4bit if swapping in non-quantized 2B+ models
     hallucination_max_repeat=4,  # block degenerate repetition loops from auto-accept
 )
@@ -298,6 +298,12 @@ class CohereTranscribeBackend(BaseASRBackend):
             self.model.eval()
         except Exception as exc:
             msg = str(exc)
+            if self.device != "cuda" and (is_prequant or load_in_4bit):
+                raise RuntimeError(
+                    f"Failed to load 4-bit quantized model '{model_id}' on CPU ({msg}). "
+                    "bitsandbytes INT4 checkpoints require a CUDA GPU; switch to GPU (CUDA) mode "
+                    "or set Model A to a non-quantized checkpoint for CPU execution."
+                ) from exc
             if any(tok in msg.lower() for tok in ("401", "403", "gated", "restricted", "token")):
                 raise RuntimeError(
                     f"Access denied loading gated model '{model_id}'. "
@@ -334,7 +340,7 @@ class CohereTranscribeBackend(BaseASRBackend):
 
 
 class QwenAsrBackend(BaseASRBackend):
-    """Audar-ASR / Qwen3-ASR backend via qwen-asr (primary) or FP16 transformers fallback."""
+    """Audar-ASR / Qwen3-ASR backend via native transformers>=5.13.0 or fallback pipeline."""
 
     def __init__(
         self,
@@ -349,43 +355,98 @@ class QwenAsrBackend(BaseASRBackend):
         self.language = language
         self.batch_size = batch_size
         self.max_new_tokens = max_new_tokens
-        self.mode = "qwen_asr"
+        self.mode = "hf_qwen3_asr"
 
         dtype = _pick_torch_dtype(self.device)
         try:
-            from qwen_asr import Qwen3ASRModel
+            from transformers import AutoProcessor, Qwen3ASRForConditionalGeneration
 
-            load_kw = dict(
-                dtype=dtype,
-                device_map="cuda:0" if self.device == "cuda" else "cpu",
-                max_inference_batch_size=batch_size,
-                max_new_tokens=max_new_tokens,
-            )
+            load_kw = {
+                "torch_dtype": dtype,
+                "device_map": "auto" if self.device == "cuda" else None,
+            }
             if load_in_4bit and self.device == "cuda":
                 load_kw["quantization_config"] = _make_bnb_4bit_config(dtype)
-            self.model = Qwen3ASRModel.from_pretrained(model_id, **load_kw)
+            self.processor = AutoProcessor.from_pretrained(model_id)
+            self.model = Qwen3ASRForConditionalGeneration.from_pretrained(model_id, **load_kw)
+            if self.device != "cuda" and not load_in_4bit:
+                self.model.to(self.device)
+            self.model.eval()
         except ImportError:
-            from transformers import pipeline
+            try:
+                from qwen_asr import Qwen3ASRModel
 
-            print(
-                f"[WARN] `qwen-asr` not installed; falling back to `transformers` pipeline "
-                f"with trust_remote_code=True for '{model_id}'."
-            )
-            self.mode = "hf_pipe"
-            pipe_kw = dict(
-                model=model_id,
-                trust_remote_code=True,
-                torch_dtype=dtype,
-                device=0 if self.device == "cuda" else -1,
-            )
-            if load_in_4bit and self.device == "cuda":
-                pipe_kw["model_kwargs"] = {"quantization_config": _make_bnb_4bit_config(dtype)}
-            self.pipe = pipeline("automatic-speech-recognition", **pipe_kw)
+                self.mode = "qwen_asr"
+                load_kw = dict(
+                    dtype=dtype,
+                    device_map="cuda:0" if self.device == "cuda" else "cpu",
+                    max_inference_batch_size=batch_size,
+                    max_new_tokens=max_new_tokens,
+                )
+                if load_in_4bit and self.device == "cuda":
+                    load_kw["quantization_config"] = _make_bnb_4bit_config(dtype)
+                self.model = Qwen3ASRModel.from_pretrained(model_id, **load_kw)
+            except ImportError:
+                from transformers import pipeline
+
+                self.mode = "hf_pipe"
+                pipe_kw = dict(
+                    model=model_id,
+                    trust_remote_code=True,
+                    torch_dtype=dtype,
+                    device=0 if self.device == "cuda" else -1,
+                )
+                if load_in_4bit and self.device == "cuda":
+                    pipe_kw["model_kwargs"] = {"quantization_config": _make_bnb_4bit_config(dtype)}
+                self.pipe = pipeline("automatic-speech-recognition", **pipe_kw)
 
     def transcribe_file(self, wav_path: Path) -> str:
         return self.transcribe_batch([wav_path])[0]
 
     def transcribe_batch(self, wav_paths: List[Path]) -> List[str]:
+        if self.mode == "hf_qwen3_asr":
+            dev = getattr(self.model, "device", self.device)
+            m_dtype = getattr(self.model, "dtype", torch.float16 if self.device == "cuda" else torch.float32)
+            out: List[str] = []
+            for p in wav_paths:
+                audio_arr = _load_16k_mono(p)
+                if len(audio_arr) < 800 or float(np.abs(audio_arr).max()) < 1e-7:
+                    out.append("")
+                    continue
+                if hasattr(self.processor, "apply_transcription_request"):
+                    inputs = self.processor.apply_transcription_request(
+                        audio=str(p),
+                        language=self.language,
+                    )
+                else:
+                    inputs = self.processor(
+                        audio_arr,
+                        sampling_rate=SR,
+                        return_tensors="pt",
+                    )
+                moved = {}
+                for k, v in inputs.items():
+                    if hasattr(v, "to"):
+                        if hasattr(v, "is_floating_point") and v.is_floating_point():
+                            moved[k] = v.to(device=dev, dtype=m_dtype)
+                        else:
+                            moved[k] = v.to(device=dev)
+                    else:
+                        moved[k] = v
+                with torch.no_grad():
+                    outputs = self.model.generate(**moved, max_new_tokens=self.max_new_tokens)
+                if "input_ids" in moved and hasattr(outputs, "__getitem__"):
+                    prompt_len = moved["input_ids"].shape[1]
+                    gen_ids = outputs[:, prompt_len:]
+                else:
+                    gen_ids = outputs
+                try:
+                    decoded = self.processor.batch_decode(gen_ids, return_format="transcription_only")
+                except TypeError:
+                    decoded = self.processor.batch_decode(gen_ids, skip_special_tokens=True)
+                txt = decoded[0] if isinstance(decoded, (list, tuple)) and decoded else ("" if isinstance(decoded, (list, tuple)) else decoded)
+                out.append(str(txt).strip())
+            return out
         if self.mode == "qwen_asr":
             results = self.model.transcribe(
                 audio=[str(p) for p in wav_paths],

@@ -1,12 +1,12 @@
 # gui/regions_tab.py -- Step 3 Interactive Mel Spectrogram & Draggable Region Border Editor
 import json
-from pathlib import Path
 from typing import Optional
 from PySide6.QtCore import Qt, QTimer, QUrl, Signal
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
     QComboBox,
     QDoubleSpinBox,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 
 import env_manager
 from gui.spectrogram_widget import SpectrogramCanvas
+from gui.theme import set_prop
 from gui.workers import SpectrogramWorker, SubprocessWorker
 from project_state import CorpusProject, REGION_LABELS
 
@@ -31,9 +32,8 @@ class RegionsTab(QWidget):
 
     project_modified = Signal()
 
-    def __init__(self, get_hf_token_cb=None, parent=None) -> None:
+    def __init__(self, parent=None) -> None:
         super().__init__(parent)
-        self._get_hf_token = get_hf_token_cb or (lambda: "")
         self.project: Optional[CorpusProject] = None
         self._spec_worker: Optional[SpectrogramWorker] = None
         self._reseg_worker: Optional[SubprocessWorker] = None
@@ -54,8 +54,11 @@ class RegionsTab(QWidget):
         root = QVBoxLayout(self)
         root.setSpacing(8)
 
-        # Top navigation / playback bar
-        nav = QHBoxLayout()
+        # Top navigation / playback bar inside a card
+        nav_card = QFrame()
+        set_prop(nav_card, "card", "true")
+        nav = QHBoxLayout(nav_card)
+        nav.setContentsMargins(10, 8, 10, 8)
         nav.addWidget(QLabel("Window Start (s):"))
         self.spn_t0 = QDoubleSpinBox()
         self.spn_t0.setRange(0.0, 86400.0)
@@ -77,6 +80,7 @@ class RegionsTab(QWidget):
         self.btn_zoom_in = QPushButton("Zoom In")
         self.btn_zoom_out = QPushButton("Zoom Out")
         self.btn_play_reg = QPushButton("Play Selected Region")
+        set_prop(self.btn_play_reg, "variant", "primary")
         self.btn_stop = QPushButton("Stop")
 
         self.btn_render.clicked.connect(self.render_window)
@@ -93,21 +97,33 @@ class RegionsTab(QWidget):
         ):
             nav.addWidget(b)
         nav.addStretch(1)
-        root.addLayout(nav)
+        tip = QLabel("Tip: Drag white border handles to move boundaries")
+        set_prop(tip, "muted", "true")
+        nav.addWidget(tip)
+        root.addWidget(nav_card)
 
         # Vertical splitter: interactive spectrogram canvas + table/controls
         split = QSplitter(Qt.Vertical)
+        spec_card = QFrame()
+        set_prop(spec_card, "card", "true")
+        sc_lay = QVBoxLayout(spec_card)
+        sc_lay.setContentsMargins(8, 8, 8, 8)
         self.canvas = SpectrogramCanvas()
         self.canvas.border_moved.connect(self._on_border_dragged)
         self.canvas.region_selected.connect(self._select_region_by_id)
         self.canvas.time_clicked.connect(lambda t: self.spn_split.setValue(t))
-        split.addWidget(self.canvas)
+        sc_lay.addWidget(self.canvas)
+        split.addWidget(spec_card)
 
         bottom = QWidget()
         blay = QHBoxLayout(bottom)
+        blay.setContentsMargins(0, 4, 0, 0)
 
         self.table = QTableWidget(0, 6)
         self.table.setHorizontalHeaderLabels(["ID", "Start (s)", "End (s)", "Dur (s)", "Label", "Conf / Src"])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setAlternatingRowColors(True)
+        self.table.setShowGrid(False)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
         self.table.setSelectionMode(QTableWidget.SingleSelection)
@@ -115,7 +131,7 @@ class RegionsTab(QWidget):
         self.table.itemSelectionChanged.connect(self._on_table_select)
         blay.addWidget(self.table, 3)
 
-        ed_box = QGroupBox("Region Override Controls (Drag white border handles on spectrogram or edit below)")
+        ed_box = QGroupBox("Region Override Controls")
         ed_lay = QVBoxLayout(ed_box)
 
         row_lbl = QHBoxLayout()
@@ -123,6 +139,7 @@ class RegionsTab(QWidget):
         self.cmb_label = QComboBox()
         self.cmb_label.addItems(REGION_LABELS)
         self.btn_apply_lbl = QPushButton("Apply Label")
+        set_prop(self.btn_apply_lbl, "variant", "primary")
         self.btn_apply_lbl.clicked.connect(self._apply_label)
         row_lbl.addWidget(self.cmb_label, 1)
         row_lbl.addWidget(self.btn_apply_lbl)
@@ -142,6 +159,7 @@ class RegionsTab(QWidget):
         row_ops = QHBoxLayout()
         self.btn_merge = QPushButton("Merge with Next")
         self.btn_delete = QPushButton("Delete Region")
+        set_prop(self.btn_delete, "variant", "danger")
         self.btn_merge.clicked.connect(self._merge_next)
         self.btn_delete.clicked.connect(self._delete_region)
         row_ops.addWidget(self.btn_merge)
@@ -167,6 +185,7 @@ class RegionsTab(QWidget):
         ed_lay.addLayout(row_add)
 
         self.btn_resegment = QPushButton("Re-segment Selected Region (Step 4, Preserves Untouched IDs)")
+        set_prop(self.btn_resegment, "variant", "primary")
         self.btn_resegment.clicked.connect(self._resegment_selected)
         ed_lay.addWidget(self.btn_resegment)
         ed_lay.addStretch(1)
@@ -202,6 +221,7 @@ class RegionsTab(QWidget):
         self.table.setRowCount(len(regs))
         sel_row = -1
         for row_idx, r in enumerate(regs):
+            self.table.setRowHeight(row_idx, 30)
             rid = r["region_id"]
             if rid == self._selected_region_id:
                 sel_row = row_idx
@@ -351,7 +371,7 @@ class RegionsTab(QWidget):
             "print('Updated segments count:', len(df))"
         )
         self.btn_resegment.setEnabled(False)
-        env = env_manager.build_pipeline_env(hf_token=self._get_hf_token())
+        env = env_manager.build_pipeline_env()
         self._reseg_worker = SubprocessWorker([[str(py), "-c", code]], cwd=str(sroot), env=env, parent=self)
         self._reseg_worker.finished_ok.connect(self._on_resegment_done)
         self._reseg_worker.start()

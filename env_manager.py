@@ -1,11 +1,17 @@
-# env_manager.py -- Bootstrap & manage app-local .venv, GPU/CUDA, ffmpeg, and model caches
+# env_manager.py -- Bootstrap & manage app-local .venv, GPU/CUDA, VRAM checks, ffmpeg, and model caches
 import json
 import os
 import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
+
+CUDA_WHEEL_OPTIONS: List[Tuple[str, str]] = [
+    ("cu124", "CUDA 12.4 (Recommended)"),
+    ("cu121", "CUDA 12.1"),
+    ("cu118", "CUDA 11.8"),
+]
 
 DEPENDENCY_GROUPS: Dict[str, dict] = {
     "pytorch": {
@@ -14,7 +20,7 @@ DEPENDENCY_GROUPS: Dict[str, dict] = {
         "imports": ["torch", "torchaudio"],
     },
     "core": {
-        "title": "Core Audio, Plotting & yt-dlp",
+        "title": "Core Audio, Plotting and yt-dlp",
         "packages": [
             "numpy>=1.24,<2.0",
             "scipy>=1.11",
@@ -36,21 +42,20 @@ DEPENDENCY_GROUPS: Dict[str, dict] = {
     "asr": {
         "title": "Step 6 Dual ASR + 4-bit Quantization + jiwer",
         "packages": [
-            "transformers>=5.4.0",
+            "transformers>=5.13.0",
             "accelerate>=1.0.0",
             "bitsandbytes>=0.43.0",
             "huggingface-hub>=0.26.0",
             "safetensors>=0.4.5",
             "sentencepiece>=0.2.0",
             "protobuf>=4.25.0",
-            "qwen-asr",
             "jiwer>=3.0.4",
         ],
-        "imports": ["transformers", "accelerate", "bitsandbytes", "huggingface_hub", "qwen_asr", "jiwer"],
+        "imports": ["transformers", "accelerate", "bitsandbytes", "huggingface_hub", "jiwer"],
     },
     "dialect": {
         "title": "Arabic Dialect Tagging (SpeechBrain)",
-        "packages": ["speechbrain>=1.0.0"],
+        "packages": ["speechbrain>=1.0.2"],
         "imports": ["speechbrain"],
     },
 }
@@ -99,7 +104,7 @@ def find_base_python() -> Optional[str]:
 
 
 def detect_gpu() -> dict:
-    """Query nvidia-smi for GPU name, VRAM, and recommended PyTorch wheel tag."""
+    """Dynamically query nvidia-smi for available GPU name(s), VRAM, and recommended PyTorch wheel tag."""
     try:
         res = subprocess.run(
             ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"],
@@ -108,27 +113,132 @@ def detect_gpu() -> dict:
             timeout=5,
         )
         if res.returncode == 0 and res.stdout.strip():
-            line = res.stdout.strip().splitlines()[0]
-            parts = [p.strip() for p in line.split(",")]
-            name = parts[0]
-            vram_mb = 0
-            if len(parts) > 1:
-                digits = "".join(ch for ch in parts[1] if ch.isdigit())
-                if digits:
-                    vram_mb = int(digits)
-            return {
-                "has_nvidia": True,
-                "name": name,
-                "vram_mb": vram_mb,
-                "recommended_cuda": "cu124",
-            }
+            gpus: List[dict] = []
+            for raw_line in res.stdout.strip().splitlines():
+                line = raw_line.strip()
+                if not line:
+                    continue
+                parts = [p.strip() for p in line.split(",")]
+                name = parts[0]
+                vram_mb = 0
+                if len(parts) > 1:
+                    digits = "".join(ch for ch in parts[1] if ch.isdigit())
+                    if digits:
+                        vram_mb = int(digits)
+                gpus.append({"name": name, "vram_mb": vram_mb})
+            if gpus:
+                best = max(gpus, key=lambda g: g["vram_mb"])
+                return {
+                    "has_nvidia": True,
+                    "name": best["name"],
+                    "vram_mb": best["vram_mb"],
+                    "gpus": gpus,
+                    "recommended_cuda": "cu124",
+                }
     except Exception:
         pass
     return {
         "has_nvidia": False,
-        "name": "None (CPU only)",
+        "name": "None detected (CPU)",
         "vram_mb": 0,
+        "gpus": [],
         "recommended_cuda": "cpu",
+    }
+
+
+def assess_vram(
+    gpu: dict,
+    compute_mode: str,
+    model_a: str = "NAMAA-Space/cohere-transcribe-arabic-07-2026-int4",
+    model_b: str = "audarai/Audar-ASR-V1-Flash",
+    batch_size: int = 1,
+    load_in_4bit: bool = False,
+) -> dict:
+    """Assess VRAM sufficiency and compute compatibility for selected device and ASR settings."""
+    ma = (model_a or "").lower()
+    mb = (model_b or "").lower()
+    bs = max(1, int(batch_size or 1))
+
+    a_is_4bit = bool(load_in_4bit) or any(t in ma for t in ("int4", "4bit", "bnb"))
+    req_a = 2600 if a_is_4bit else (5600 if "cohere" in ma else 3200)
+
+    if "flash" in mb or "0.6b" in mb:
+        req_b = (1600 if load_in_4bit else 2200) + 350 * (bs - 1)
+    elif "turbo" in mb or "1.7b" in mb or "audar" in mb or "qwen" in mb:
+        req_b = (2600 if load_in_4bit else 4600) + 450 * (bs - 1)
+    else:
+        req_b = 2400 + 300 * (bs - 1)
+
+    required_vram_mb = max(req_a, req_b)
+    vram_mb = int(gpu.get("vram_mb") or 0)
+    mode = (compute_mode or "cuda").lower()
+
+    if mode == "cpu":
+        if any(t in ma for t in ("int4", "4bit", "bnb")):
+            return {
+                "level": "warn",
+                "title": "CPU Mode — Quantized Model Note",
+                "message": (
+                    "CPU mode selected. Note: pre-quantized bitsandbytes INT4 checkpoints (Model A) "
+                    "target CUDA GPUs and may fail or run slowly on CPU; switch to GPU mode or choose "
+                    "a non-INT4 Model A for pure CPU runs."
+                ),
+                "required_vram_mb": required_vram_mb,
+                "detected_vram_mb": vram_mb,
+            }
+        return {
+            "level": "info",
+            "title": "CPU Execution Mode",
+            "message": "Running on CPU — no CUDA GPU required. Steps 3, 5, and 6 will run slower than on GPU.",
+            "required_vram_mb": required_vram_mb,
+            "detected_vram_mb": vram_mb,
+        }
+
+    has_gpu = bool(gpu.get("has_nvidia"))
+    gpu_name = gpu.get("name") or "Unknown GPU"
+    if not has_gpu:
+        return {
+            "level": "error",
+            "title": "No CUDA GPU Detected",
+            "message": (
+                "GPU (CUDA) mode is selected, but no NVIDIA GPU was detected. "
+                "Switch to CPU mode or install NVIDIA drivers."
+            ),
+            "required_vram_mb": required_vram_mb,
+            "detected_vram_mb": vram_mb,
+        }
+    if vram_mb > 0 and vram_mb < required_vram_mb:
+        return {
+            "level": "error",
+            "title": "Insufficient GPU VRAM",
+            "message": (
+                f"Detected {gpu_name} ({vram_mb} MB VRAM), below the ~{required_vram_mb} MB peak VRAM "
+                "needed for the selected models/batch size. Expect CUDA out-of-memory errors — switch "
+                "to CPU, use INT4/Flash models, enable 4-bit quantization, or set batch size to 1."
+            ),
+            "required_vram_mb": required_vram_mb,
+            "detected_vram_mb": vram_mb,
+        }
+    if vram_mb > 0 and vram_mb < required_vram_mb + 1600:
+        return {
+            "level": "warn",
+            "title": "Low / Tight GPU VRAM",
+            "message": (
+                f"Detected {gpu_name} ({vram_mb} MB VRAM) vs ~{required_vram_mb} MB estimated peak VRAM. "
+                "Close GPU-heavy apps (browsers/games) and keep batch size = 1 to avoid out-of-memory errors."
+            ),
+            "required_vram_mb": required_vram_mb,
+            "detected_vram_mb": vram_mb,
+        }
+    return {
+        "level": "ok",
+        "title": "GPU VRAM Ready",
+        "message": (
+            f"Detected {gpu_name} ({vram_mb} MB VRAM) comfortably meets the "
+            f"~{required_vram_mb} MB peak VRAM requirement."
+        ),
+        "required_vram_mb": required_vram_mb,
+        "detected_vram_mb": vram_mb,
     }
 
 
@@ -205,8 +315,11 @@ def build_install_command(
         raise KeyError(f"Unknown dependency group: {group_key}")
     py = venv_python(venv_dir)
     cmd = [str(py), "-m", "pip", "install", "--upgrade"]
-    if group_key == "pytorch" and cuda_tag and cuda_tag != "cpu":
-        cmd.extend(["--index-url", f"https://download.pytorch.org/whl/{cuda_tag}"])
+    if group_key == "pytorch" and cuda_tag:
+        if cuda_tag == "cpu":
+            cmd.extend(["--index-url", "https://download.pytorch.org/whl/cpu"])
+        else:
+            cmd.extend(["--index-url", f"https://download.pytorch.org/whl/{cuda_tag}"])
     cmd.extend(DEPENDENCY_GROUPS[group_key]["packages"])
     return cmd
 
@@ -236,7 +349,6 @@ def create_venv(
 def build_pipeline_env(
     venv_dir: Optional[Path] = None,
     app_root: Optional[Path] = None,
-    hf_token: Optional[str] = None,
 ) -> dict:
     """Return environment dict with <app_root>/bin and .venv binaries on PATH + UTF-8."""
     root = Path(app_root) if app_root else get_app_root()
@@ -250,8 +362,6 @@ def build_pipeline_env(
     env["PATH"] = os.pathsep.join(prefix_paths + ([existing] if existing else []))
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
-    if hf_token and hf_token.strip():
-        env["HF_TOKEN"] = hf_token.strip()
     return env
 
 
@@ -296,42 +406,68 @@ def check_environment(
         }
 
     torch_cuda_ready = False
+    torch_version = ""
+    torch_cuda_version = ""
     if py.is_file():
         probe_payload = {gk: gmeta["imports"] for gk, gmeta in DEPENDENCY_GROUPS.items()}
         probe_code = (
-            "import importlib, json\n"
+            "import importlib.util, json\n"
             f"spec = {json.dumps(probe_payload)}\n"
             "res = {}\n"
             "for gk, mods in spec.items():\n"
-            "    miss = []\n"
-            "    for m in mods:\n"
-            "        try:\n"
-            "            importlib.import_module(m)\n"
-            "        except Exception:\n"
-            "            miss.append(m)\n"
-            "    res[gk] = miss\n"
+            "    res[gk] = [m for m in mods if importlib.util.find_spec(m) is None]\n"
             "cuda_ok = False\n"
-            "try:\n"
-            "    import torch\n"
-            "    cuda_ok = bool(torch.cuda.is_available())\n"
-            "except Exception:\n"
-            "    pass\n"
-            "print(json.dumps({'missing': res, 'cuda_ok': cuda_ok}))\n"
+            "torch_ver = ''\n"
+            "cuda_ver = ''\n"
+            "gpu_name = ''\n"
+            "gpu_vram = 0\n"
+            "if importlib.util.find_spec('torch') is not None:\n"
+            "    try:\n"
+            "        import torch\n"
+            "        torch_ver = str(getattr(torch, '__version__', '') or '')\n"
+            "        cuda_ver = str(getattr(getattr(torch, 'version', None), 'cuda', '') or '')\n"
+            "        cuda_ok = bool(torch.cuda.is_available())\n"
+            "        if cuda_ok:\n"
+            "            gpu_name = str(torch.cuda.get_device_name(0))\n"
+            "            gpu_vram = int(torch.cuda.get_device_properties(0).total_memory // (1024 * 1024))\n"
+            "    except Exception:\n"
+            "        pass\n"
+            "payload = {\n"
+            "    'missing': res, 'cuda_ok': cuda_ok, 'torch_ver': torch_ver,\n"
+            "    'cuda_ver': cuda_ver, 'gpu_name': gpu_name, 'gpu_vram': gpu_vram,\n"
+            "}\n"
+            "print('__ENV_JSON__:' + json.dumps(payload))\n"
         )
         try:
             proc = subprocess.run(
                 [str(py), "-c", probe_code],
                 capture_output=True,
                 text=True,
-                timeout=25,
+                timeout=60,
             )
-            if proc.returncode == 0 and proc.stdout.strip():
-                parsed = json.loads(proc.stdout.strip().splitlines()[-1])
-                torch_cuda_ready = bool(parsed.get("cuda_ok", False))
-                for gk, miss in parsed.get("missing", {}).items():
-                    if gk in groups_status:
-                        groups_status[gk]["missing"] = miss
-                        groups_status[gk]["ready"] = len(miss) == 0
+            if proc.returncode == 0 and proc.stdout:
+                env_lines = [
+                    ln[len("__ENV_JSON__:"):]
+                    for ln in proc.stdout.splitlines()
+                    if ln.startswith("__ENV_JSON__:")
+                ]
+                if env_lines:
+                    parsed = json.loads(env_lines[-1])
+                    torch_cuda_ready = bool(parsed.get("cuda_ok", False))
+                    torch_version = str(parsed.get("torch_ver", "") or "")
+                    torch_cuda_version = str(parsed.get("cuda_ver", "") or "")
+                    if not gpu.get("has_nvidia") and torch_cuda_ready and parsed.get("gpu_name"):
+                        gpu = {
+                            "has_nvidia": True,
+                            "name": str(parsed["gpu_name"]),
+                            "vram_mb": int(parsed.get("gpu_vram") or 0),
+                            "gpus": [{"name": str(parsed["gpu_name"]), "vram_mb": int(parsed.get("gpu_vram") or 0)}],
+                            "recommended_cuda": "cu124",
+                        }
+                    for gk, miss in parsed.get("missing", {}).items():
+                        if gk in groups_status:
+                            groups_status[gk]["missing"] = miss
+                            groups_status[gk]["ready"] = len(miss) == 0
         except Exception:
             pass
 
@@ -342,6 +478,8 @@ def check_environment(
         "venv_python": str(py),
         "gpu": gpu,
         "torch_cuda_ready": torch_cuda_ready,
+        "torch_version": torch_version,
+        "torch_cuda_version": torch_cuda_version,
         "ffmpeg": ffmpeg_info,
         "groups": groups_status,
         "models": models,

@@ -11,7 +11,7 @@ pip install -r requirements-gui.txt
 python app.py
 ```
 
-Inside the **Setup & Dependencies** tab, you can create/manage the app-local `.venv`, auto-detect your GPU (`CUDA`), link `ffmpeg` via `imageio-ffmpeg` if missing on `PATH`, install every dependency group (`PyTorch`, `Core`, `PANNs/VAD`, `ASR/bitsandbytes`, `Dialect`), and pre-download model weights.
+Inside the **Setup & Dependencies** tab, the app dynamically discovers your GPU and VRAM (or CPU fallback), lets you choose between **GPU (CUDA)** and **CPU Only** execution with a live **VRAM requirement check & warning**, downloads the matching CUDA (`cu124`/`cu121`/`cu118`) or CPU PyTorch wheels into `.venv`, links `ffmpeg` via `imageio-ffmpeg` if missing on `PATH`, installs every dependency group (`PyTorch`, `Core`, `PANNs/VAD`, `ASR/bitsandbytes`, `Dialect`), and pre-downloads open model weights (no Hugging Face token required for defaults).
 
 To package a clean standalone release folder (`dist/ASRCorpusStudio/`) that bootstraps `.venv` on first run:
 
@@ -33,9 +33,9 @@ python build_release.py
    ```
    > **Note:** On first run, `panns_inference` downloads its SoundEventDetection CNN checkpoint (~327 MB) via `wget` if not already cached in `~/panns_data/`.
    >
-   > **4 GB VRAM Defaults (GTX 1650 Ti):** Step 6 defaults to `NAMAA-Space/cohere-transcribe-arabic-07-2026-int4` (4-bit NF4), `audarai/Audar-ASR-V1-Flash` (0.78B FP16, `batch_size=1`), and `NAMAA-Space/nadi26-adi20-ecapa-tdnn` run sequentially with GPU memory unloaded between passes (< 3 GB peak VRAM).
+   > **4 GB+ VRAM Defaults:** Step 6 defaults to `NAMAA-Space/cohere-transcribe-arabic-07-2026-int4` (4-bit NF4), `audarai/Audar-ASR-V1-Flash` (0.78B FP16 via native `transformers>=5.13.0`, `batch_size=1`), and `NAMAA-Space/nadi26-adi20-ecapa-tdnn` run sequentially with GPU memory unloaded between passes (< 3 GB peak VRAM). No `qwen-asr` package or Hugging Face token is required for the default open-access models.
    >
-   > **Optional Larger GPU / Gated Models:** To run the full 2B checkpoints instead (`CohereLabs/cohere-transcribe-arabic-07-2026`, gated, + `audarai/Audar-ASR-V1-Turbo`), log in with `huggingface-cli login` and pass `--model-a` / `--model-b` (and optionally `--load-in-4bit` / `--batch-size 8`).
+   > **Optional Larger GPU / Gated Models:** To run the full 2B checkpoints instead (`CohereLabs/cohere-transcribe-arabic-07-2026`, gated, + `audarai/Audar-ASR-V1-Turbo`), set `HF_TOKEN` / log in via `huggingface-cli login` and pass `--model-a` / `--model-b` (and optionally `--load-in-4bit` / `--batch-size 8`).
 
 ## Steps 1–6 Pipeline CLI
 

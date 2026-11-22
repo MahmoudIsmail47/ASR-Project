@@ -2,11 +2,12 @@
 import sys
 from pathlib import Path
 from typing import Optional
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QTimer
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -23,6 +24,7 @@ from gui.pipeline_tab import PipelineTab
 from gui.regions_tab import RegionsTab
 from gui.review_tab import ReviewTab
 from gui.setup_tab import SetupTab
+from gui.theme import apply_theme, set_prop
 from project_state import CorpusProject, discover_videos
 
 
@@ -32,7 +34,7 @@ class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("Arabic Speech Corpus Studio (Steps 1-8)")
-        self.resize(1380, 880)
+        self.resize(1340, 860)
 
         self.project: Optional[CorpusProject] = None
         self._timer_paused = False
@@ -46,26 +48,37 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence("Ctrl+S"), self, activated=self._save_active_project)
         self.refresh_video_list()
 
-        # Start on Setup tab if .venv or dependencies are missing
-        if not self.setup_tab.env_info().get("all_deps_ready", False):
+        # Sync initial environment & open Setup tab if .venv or dependencies are missing
+        init_info = self.setup_tab.env_info()
+        self.pipeline_tab.sync_environment(init_info, self.setup_tab.selected_device())
+        if not init_info.get("all_deps_ready", False):
             self.tabs.setCurrentWidget(self.setup_tab)
 
     def _build_ui(self) -> None:
         central = QWidget()
         self.setCentralWidget(central)
         root = QVBoxLayout(central)
-        root.setContentsMargins(8, 8, 8, 8)
-        root.setSpacing(6)
+        root.setContentsMargins(10, 10, 10, 10)
+        root.setSpacing(8)
 
-        # Persistent top toolbar
-        bar = QHBoxLayout()
-        bar.addWidget(QLabel("Annotator:"))
+        # Persistent top toolbar inside styled card
+        top_card = QFrame()
+        set_prop(top_card, "card", "true")
+        bar = QHBoxLayout(top_card)
+        bar.setContentsMargins(10, 8, 10, 8)
+        bar.setSpacing(8)
+
+        lbl_ann = QLabel("Annotator:")
+        set_prop(lbl_ann, "muted", "true")
+        bar.addWidget(lbl_ann)
         self.txt_annotator = QLineEdit("annotator")
         self.txt_annotator.setMaximumWidth(140)
         self.txt_annotator.textChanged.connect(self._on_annotator_changed)
         bar.addWidget(self.txt_annotator)
 
-        bar.addWidget(QLabel("Loaded Video:"))
+        lbl_vid = QLabel("Loaded Video:")
+        set_prop(lbl_vid, "muted", "true")
+        bar.addWidget(lbl_vid)
         self.cmb_project = QComboBox()
         self.cmb_project.setMinimumWidth(280)
         self.cmb_project.currentIndexChanged.connect(self._on_project_combo_changed)
@@ -73,7 +86,9 @@ class MainWindow(QMainWindow):
 
         self.btn_reload = QPushButton("Reload")
         self.btn_save = QPushButton("Save (Ctrl+S)")
+        set_prop(self.btn_save, "variant", "primary")
         self.lbl_timer = QLabel("Review Timer: 0.0 min")
+        set_prop(self.lbl_timer, "muted", "true")
         self.btn_pause_timer = QPushButton("Pause Timer")
         self.lbl_dirty = QLabel("")
 
@@ -83,22 +98,31 @@ class MainWindow(QMainWindow):
 
         for w in (self.btn_reload, self.btn_save, self.lbl_timer, self.btn_pause_timer, self.lbl_dirty):
             bar.addWidget(w)
-        root.addLayout(bar)
+        root.addWidget(top_card)
 
-        # 4 Tabs
+        # 4 Tabs (double && escapes Qt mnemonic underscores)
         self.tabs = QTabWidget()
         self.setup_tab = SetupTab()
-        self.pipeline_tab = PipelineTab(get_hf_token_cb=self.setup_tab.hf_token)
-        self.regions_tab = RegionsTab(get_hf_token_cb=self.setup_tab.hf_token)
-        self.review_tab = ReviewTab(get_hf_token_cb=self.setup_tab.hf_token)
+        self.pipeline_tab = PipelineTab(
+            get_env_info_cb=self.setup_tab.env_info,
+            get_device_cb=self.setup_tab.selected_device,
+        )
+        self.regions_tab = RegionsTab()
+        self.review_tab = ReviewTab(get_device_cb=self.pipeline_tab.selected_device)
 
-        self.tabs.addTab(self.setup_tab, "Setup & Dependencies")
+        self.tabs.addTab(self.setup_tab, "Setup && Dependencies")
         self.tabs.addTab(self.pipeline_tab, "Pipeline (Steps 1-6)")
-        self.tabs.addTab(self.regions_tab, "Spectrogram & Regions (Step 3)")
-        self.tabs.addTab(self.review_tab, "Segment Review & Override (Step 8)")
+        self.tabs.addTab(self.regions_tab, "Spectrogram && Regions (Step 3)")
+        self.tabs.addTab(self.review_tab, "Segment Review && Override (Step 8)")
         root.addWidget(self.tabs, 1)
 
         # Cross-tab synchronization
+        self.setup_tab.environment_changed.connect(
+            lambda info: self.pipeline_tab.sync_environment(info)
+        )
+        self.setup_tab.compute_mode_changed.connect(
+            lambda mode: self.pipeline_tab.sync_environment(None, device_mode=mode)
+        )
         self.pipeline_tab.project_ready.connect(self._on_pipeline_project_ready)
         self.regions_tab.project_modified.connect(self._on_project_modified_from_regions)
         self.review_tab.project_modified.connect(self._sync_dirty_badge)
@@ -165,10 +189,10 @@ class MainWindow(QMainWindow):
     def _sync_dirty_badge(self) -> None:
         if self.project and self.project.dirty:
             self.lbl_dirty.setText("* Unsaved edits")
-            self.lbl_dirty.setStyleSheet("color: #B45309; font-weight: bold;")
+            self.lbl_dirty.setStyleSheet("color: #FBBF24; font-weight: bold;")
         else:
             self.lbl_dirty.setText("Saved" if self.project else "")
-            self.lbl_dirty.setStyleSheet("color: #15803D;")
+            self.lbl_dirty.setStyleSheet("color: #4ADE80; font-weight: bold;")
 
     def _toggle_timer(self) -> None:
         self._timer_paused = not self._timer_paused
@@ -204,7 +228,7 @@ class MainWindow(QMainWindow):
 
 def launch() -> None:
     app = QApplication(sys.argv)
-    app.setStyle("Fusion")
+    apply_theme(app)
     win = MainWindow()
     win.show()
     sys.exit(app.exec())
