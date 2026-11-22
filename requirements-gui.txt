@@ -1,0 +1,4 @@
+# Lightweight bootstrap requirement to launch the Step 8 GUI & Setup Manager
+PySide6>=6.7.0
+# Optional (only needed when packaging a release bundle with build_release.py):
+# pyinstaller>=6.0

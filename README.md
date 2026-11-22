@@ -2,7 +2,25 @@
 
 Pipeline for building a labelled Arabic speech corpus from online videos.
 
-## Setup
+## Desktop GUI & Standalone Release (Step 8)
+
+Launch the unified PySide6 desktop app with a minimal bootstrap environment (`PySide6` only):
+
+```bash
+pip install -r requirements-gui.txt
+python app.py
+```
+
+Inside the **Setup & Dependencies** tab, you can create/manage the app-local `.venv`, auto-detect your GPU (`CUDA`), link `ffmpeg` via `imageio-ffmpeg` if missing on `PATH`, install every dependency group (`PyTorch`, `Core`, `PANNs/VAD`, `ASR/bitsandbytes`, `Dialect`), and pre-download model weights.
+
+To package a clean standalone release folder (`dist/ASRCorpusStudio/`) that bootstraps `.venv` on first run:
+
+```bash
+pip install pyinstaller
+python build_release.py
+```
+
+## Setup (Manual CLI Alternative)
 
 1. Install system `ffmpeg` (must be on `PATH`):
    ```bash
@@ -67,6 +85,8 @@ Each processed video writes to `data/<VIDEO_ID>/`:
 - `audio_snr_hist.png` — Step 5 `speech` vs. `mixed` SNR distribution histograms across all 3 methods + combined SNR.
 - `audio_asr.csv` — Step 6 transcripts (`asr_a`, `asr_b`, normalized forms, `wer`, `cer`, `word_diff`, `final_transcript`, `status`, `transcript_source`, `asr_model_a`, `asr_model_b`, `dialect`, `dialect_conf`, `dialect_top2`).
 - `audio_asr_cache.json` / `audio_dialect_cache.json` — Per-`seg_id` resumable inference caches.
+- `corpus.csv` / `<VIDEO_ID>_corpus_final.csv` — Unified Step 7/8 corpus CSV combining reviewed `speech`/`mixed` segments and `music` regions.
+- `audit_log.jsonl` & `session_stats.json` — Append-only human override history (`who`, `when`, `old`, `new`) and review timer minutes for the IEEE report.
 - Helper APIs in `segment.py` for Steps 7–8:
   - `resegment_region(wav, region_id)` updates one edited region without renumbering untouched segments.
   - `build_corpus_skeleton(wav, include_silence=False)` merges `speech`/`mixed` segments (automatically joining `audio_snr.csv`, `audio_asr.csv`, and `audio_dialect.csv`) with `music` regions into a unified DataFrame for Step 8 annotation and final Step 7 CSV export.

@@ -1,0 +1,778 @@
+# project_state.py -- Pure-stdlib state model, overrides, audit log & WAV slicing for Step 8 GUI
+import csv
+import datetime as dt
+import difflib
+import html
+import json
+import math
+import wave
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+SR = 16000
+REGION_LABELS = ["speech", "music", "silence", "mixed"]
+SEGMENT_LABELS = ["speech", "mixed", "music"]
+SNR_LABELS = ["clean", "noisy"]
+
+REGION_COLS = ["region_id", "start", "end", "label", "confidence", "source"]
+SEG_COLS = [
+    "video_id", "seg_id", "start", "end", "duration", "label",
+    "region_id", "region_confidence", "start_edge", "end_edge",
+    "needs_check", "file",
+]
+CORPUS_COLS = [
+    "video_id", "item_id", "start", "end", "duration", "label",
+    "region_id", "region_confidence", "source", "start_edge", "end_edge",
+    "needs_check", "file", "snr_energy_db", "snr_energy_source",
+    "snr_wada_db", "snr_squim_db", "squim_stoi", "squim_pesq",
+    "snr_combined_db", "snr_label", "snr_disagree", "snr_source",
+    "asr_a", "asr_b", "asr_a_norm", "asr_b_norm", "wer", "cer", "word_diff",
+    "final_transcript", "status", "transcript_source", "asr_model_a", "asr_model_b",
+    "dialect", "dialect_conf", "dialect_top2", "edited_by", "edit_notes",
+]
+
+
+def make_seg_id(vid: str, start_s: float, end_s: float) -> str:
+    """Create deterministic timestamp-based segment ID matching segment.py."""
+    return f"{vid}_{int(round(start_s * 1000)):08d}_{int(round(end_s * 1000)):08d}"
+
+
+def _now_iso() -> str:
+    return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
+
+
+def _to_float(val, default: float = 0.0) -> float:
+    if val is None or val == "":
+        return default
+    try:
+        f = float(val)
+        return default if math.isnan(f) else f
+    except (ValueError, TypeError):
+        return default
+
+
+def _to_int(val, default: int = 0) -> int:
+    if val is None or val == "":
+        return default
+    try:
+        return int(float(val))
+    except (ValueError, TypeError):
+        return default
+
+
+def _to_bool(val) -> bool:
+    if isinstance(val, bool):
+        return val
+    return str(val).strip().lower() in ("true", "1", "yes")
+
+
+def wav_duration_sec(wav_path: Path) -> float:
+    if not wav_path.is_file():
+        return 0.0
+    with wave.open(str(wav_path), "rb") as w:
+        sr = w.getframerate()
+        return w.getnframes() / float(sr) if sr else 0.0
+
+
+def slice_wav_pcm16(src_wav: Path, start_s: float, end_s: float, dst_wav: Path) -> Path:
+    """Slice [start_s, end_s] from src_wav into dst_wav using pure stdlib wave."""
+    dst_wav.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(src_wav), "rb") as r:
+        ch = r.getnchannels()
+        sw = r.getsampwidth()
+        sr = r.getframerate()
+        tot = r.getnframes()
+        f0 = max(0, min(tot, int(round(start_s * sr))))
+        f1 = max(f0, min(tot, int(round(end_s * sr))))
+        r.setpos(f0)
+        raw = r.readframes(f1 - f0)
+
+    with wave.open(str(dst_wav), "wb") as w:
+        w.setnchannels(ch)
+        w.setsampwidth(sw)
+        w.setframerate(sr)
+        w.writeframes(raw)
+    return dst_wav
+
+
+def highlight_word_diffs(text_a: str, text_b: str) -> Tuple[str, str]:
+    """Return RTL HTML snippets highlighting differing words between ASR-A and ASR-B."""
+    wa = (text_a or "").split()
+    wb = (text_b or "").split()
+    sm = difflib.SequenceMatcher(a=wa, b=wb)
+    out_a: List[str] = []
+    out_b: List[str] = []
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        seg_a = " ".join(html.escape(w) for w in wa[i1:i2])
+        seg_b = " ".join(html.escape(w) for w in wb[j1:j2])
+        if tag == "equal":
+            if seg_a:
+                out_a.append(seg_a)
+            if seg_b:
+                out_b.append(seg_b)
+        elif tag == "replace":
+            if seg_a:
+                out_a.append(f'<span style="background:#FEF08A;color:#854D0E;padding:1px 3px;border-radius:3px;">{seg_a}</span>')
+            if seg_b:
+                out_b.append(f'<span style="background:#FEF08A;color:#854D0E;padding:1px 3px;border-radius:3px;">{seg_b}</span>')
+        elif tag == "delete":
+            if seg_a:
+                out_a.append(f'<span style="background:#FECACA;color:#991B1B;padding:1px 3px;border-radius:3px;">{seg_a}</span>')
+        elif tag == "insert":
+            if seg_b:
+                out_b.append(f'<span style="background:#BBF7D0;color:#166534;padding:1px 3px;border-radius:3px;">{seg_b}</span>')
+    return (
+        f'<div dir="rtl" style="font-size:14px;line-height:1.7;">{" ".join(out_a) or "<i>(empty)</i>"}</div>',
+        f'<div dir="rtl" style="font-size:14px;line-height:1.7;">{" ".join(out_b) or "<i>(empty)</i>"}</div>',
+    )
+
+
+def discover_videos(data_root: Path = Path("data")) -> List[Path]:
+    """List video folders under data_root containing audio.wav or meta.json."""
+    root = Path(data_root)
+    if not root.is_dir():
+        return []
+    found = [
+        p for p in sorted(root.iterdir())
+        if p.is_dir() and ((p / "audio.wav").is_file() or (p / "meta.json").is_file())
+    ]
+    return found
+
+
+def _read_csv_dicts(path: Path) -> List[dict]:
+    if not path.is_file():
+        return []
+    with open(path, newline="", encoding="utf-8") as f:
+        return list(csv.DictReader(f))
+
+
+def _write_csv_dicts(path: Path, rows: List[dict], cols: List[str]) -> None:
+    with open(path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore")
+        writer.writeheader()
+        for r in rows:
+            writer.writerow({c: r.get(c, "") for c in cols})
+
+
+class CorpusProject:
+    """In-memory project state for Step 3 regions, Step 8 segment overrides, and audit logs."""
+
+    def __init__(self, video_dir: Path, annotator: str = "annotator") -> None:
+        self.video_dir = Path(video_dir)
+        self.annotator = annotator.strip() or "annotator"
+        self.stem = self.video_dir / "audio"
+        self.wav_path = self.video_dir / "audio.wav"
+        self.regions_csv = self.video_dir / "audio_regions.csv"
+        self.segments_csv = self.video_dir / "audio_segments.csv"
+        self.snr_csv = self.video_dir / "audio_snr.csv"
+        self.asr_csv = self.video_dir / "audio_asr.csv"
+        self.dialect_csv = self.video_dir / "audio_dialect.csv"
+        self.corpus_csv = self.video_dir / "corpus.csv"
+        self.audit_path = self.video_dir / "audit_log.jsonl"
+        self.stats_path = self.video_dir / "session_stats.json"
+        self.seg_dir = self.video_dir / "audio_segments"
+        self.tmp_dir = self.video_dir / ".ui_tmp"
+
+        meta_path = self.video_dir / "meta.json"
+        self.meta: dict = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.is_file() else {}
+        self.video_id: str = str(self.meta.get("video_id") or self.video_dir.name)
+        self.duration_sec: float = (
+            wav_duration_sec(self.wav_path) or _to_float(self.meta.get("duration_sec"), 0.0)
+        )
+
+        self.regions: List[dict] = []
+        self.items: List[dict] = []
+        self.review_seconds: float = 0.0
+        self.dirty: bool = False
+        self.load()
+
+    def _normalize_region(self, row: dict) -> dict:
+        return {
+            "region_id": _to_int(row.get("region_id")),
+            "start": round(_to_float(row.get("start")), 2),
+            "end": round(_to_float(row.get("end")), 2),
+            "label": str(row.get("label") or "speech"),
+            "confidence": round(_to_float(row.get("confidence"), 1.0), 3),
+            "source": str(row.get("source") or "auto"),
+        }
+
+    def _normalize_item(self, row: dict) -> dict:
+        item = {c: row.get(c, "") for c in CORPUS_COLS}
+        item["video_id"] = str(item["video_id"] or self.video_id)
+        item["start"] = round(_to_float(item["start"]), 3)
+        item["end"] = round(_to_float(item["end"]), 3)
+        item["duration"] = round(max(0.0, item["end"] - item["start"]), 3)
+        item["region_id"] = _to_int(item["region_id"], -1)
+        item["region_confidence"] = round(_to_float(item["region_confidence"], 1.0), 3)
+        item["needs_check"] = _to_bool(item["needs_check"])
+        item["snr_disagree"] = _to_bool(item["snr_disagree"])
+        item["word_diff"] = "" if item["word_diff"] in ("", None) else _to_int(item["word_diff"])
+        if not item["status"]:
+            item["status"] = "no_asr" if item["label"] in ("music", "silence") else "pending"
+        return item
+
+    def load(self) -> None:
+        self.regions = [self._normalize_region(r) for r in _read_csv_dicts(self.regions_csv)]
+        self.regions.sort(key=lambda r: r["start"])
+
+        if self.corpus_csv.is_file():
+            self.items = [self._normalize_item(r) for r in _read_csv_dicts(self.corpus_csv)]
+            self.items.sort(key=lambda r: r["start"])
+        else:
+            self.items = self._build_initial_items()
+
+        if self.stats_path.is_file():
+            st = json.loads(self.stats_path.read_text(encoding="utf-8"))
+            self.review_seconds = float(st.get("review_seconds", 0.0))
+        self.dirty = False
+
+    def _build_initial_items(self) -> List[dict]:
+        segs = _read_csv_dicts(self.segments_csv)
+        snr_map = {r["seg_id"]: r for r in _read_csv_dicts(self.snr_csv) if r.get("seg_id")}
+        asr_map = {r["seg_id"]: r for r in _read_csv_dicts(self.asr_csv) if r.get("seg_id")}
+        d_map = {r["seg_id"]: r for r in _read_csv_dicts(self.dialect_csv) if r.get("seg_id")}
+
+        items: List[dict] = []
+        for s in segs:
+            sid = s.get("seg_id", "")
+            merged = dict(s)
+            merged.update(snr_map.get(sid, {}))
+            merged.update(asr_map.get(sid, {}))
+            merged.update(d_map.get(sid, {}))
+            merged["item_id"] = sid
+            merged["source"] = "segment"
+            items.append(self._normalize_item(merged))
+
+        for r in self.regions:
+            if r["label"] == "music":
+                items.append(
+                    self._normalize_item(
+                        {
+                            "video_id": self.video_id,
+                            "item_id": f"{self.video_id}_reg_{r['region_id']:05d}",
+                            "start": r["start"],
+                            "end": r["end"],
+                            "label": "music",
+                            "region_id": r["region_id"],
+                            "region_confidence": r["confidence"],
+                            "source": r["source"],
+                            "start_edge": "region",
+                            "end_edge": "region",
+                            "needs_check": False,
+                            "status": "no_asr",
+                        }
+                    )
+                )
+        items.sort(key=lambda r: r["start"])
+        return items
+
+    def reload_automatic_segments(self, keep_human_edits: bool = True) -> None:
+        """Refresh items from pipeline CSVs (e.g. after resegment_region) preserving human edits."""
+        fresh = self._build_initial_items()
+        if keep_human_edits:
+            old_map = {it["item_id"]: it for it in self.items}
+            for idx, it in enumerate(fresh):
+                old = old_map.get(it["item_id"])
+                if old and (
+                    str(old.get("transcript_source", "")).startswith("human_")
+                    or old.get("snr_source") == "human_override"
+                    or old.get("edited_by")
+                ):
+                    fresh[idx] = old
+        self.items = fresh
+        self.dirty = True
+
+    def _log_change(
+        self,
+        target_type: str,
+        target_id: str,
+        action: str,
+        field: str,
+        old_val,
+        new_val,
+        note: str = "",
+    ) -> None:
+        entry = {
+            "ts": _now_iso(),
+            "annotator": self.annotator,
+            "target_type": target_type,
+            "target_id": str(target_id),
+            "action": action,
+            "field": field,
+            "old": old_val,
+            "new": new_val,
+        }
+        if note:
+            entry["note"] = note
+        self.video_dir.mkdir(parents=True, exist_ok=True)
+        with open(self.audit_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        self.dirty = True
+
+    def read_audit_log(self) -> List[dict]:
+        if not self.audit_path.is_file():
+            return []
+        out = []
+        for line in self.audit_path.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                out.append(json.loads(line))
+        return out
+
+    # ------------------------------------------------------------------
+    # Step 3 Region Operations
+    # ------------------------------------------------------------------
+    def _find_region(self, region_id: int) -> Optional[dict]:
+        for r in self.regions:
+            if r["region_id"] == region_id:
+                return r
+        return None
+
+    def adjust_region_border(self, left_id: int, right_id: int, new_boundary_s: float) -> float:
+        left = self._find_region(left_id)
+        right = self._find_region(right_id)
+        if not left or not right:
+            raise KeyError("Region border IDs not found")
+        min_b = left["start"] + 0.10
+        max_b = right["end"] - 0.10
+        if min_b >= max_b:
+            return left["end"]
+        clamped = round(max(min_b, min(max_b, float(new_boundary_s))), 2)
+        old_end, old_start = left["end"], right["start"]
+        left["end"] = clamped
+        left["source"] = "human"
+        right["start"] = clamped
+        right["source"] = "human"
+        self._log_change("region", f"{left_id}|{right_id}", "move_border", "boundary", [old_end, old_start], clamped)
+        return clamped
+
+    def set_region_label(self, region_id: int, new_label: str) -> None:
+        if new_label not in REGION_LABELS:
+            raise ValueError(f"Invalid region label: {new_label}")
+        reg = self._find_region(region_id)
+        if not reg:
+            raise KeyError(f"Region {region_id} not found")
+        old = reg["label"]
+        if old == new_label:
+            return
+        reg["label"] = new_label
+        reg["source"] = "human"
+        self._log_change("region", region_id, "relabel", "label", old, new_label)
+
+    def split_region(self, region_id: int, split_s: float) -> int:
+        reg = self._find_region(region_id)
+        if not reg:
+            raise KeyError(f"Region {region_id} not found")
+        split_s = round(float(split_s), 2)
+        if not (reg["start"] + 0.10 <= split_s <= reg["end"] - 0.10):
+            raise ValueError("Split point must stay at least 0.10 s inside the region")
+        new_id = max((r["region_id"] for r in self.regions), default=-1) + 1
+        old_end = reg["end"]
+        reg["end"] = split_s
+        reg["source"] = "human"
+        new_reg = {
+            "region_id": new_id,
+            "start": split_s,
+            "end": old_end,
+            "label": reg["label"],
+            "confidence": reg["confidence"],
+            "source": "human",
+        }
+        self.regions.append(new_reg)
+        self.regions.sort(key=lambda r: r["start"])
+        self._log_change("region", region_id, "split", "split_s", [reg["start"], old_end], [split_s, new_id])
+        return new_id
+
+    def merge_regions(self, id_a: int, id_b: int) -> None:
+        ra = self._find_region(id_a)
+        rb = self._find_region(id_b)
+        if not ra or not rb or id_a == id_b:
+            raise ValueError("Two distinct valid region IDs required")
+        old_span = [ra["start"], ra["end"], rb["start"], rb["end"]]
+        ra["start"] = min(ra["start"], rb["start"])
+        ra["end"] = max(ra["end"], rb["end"])
+        ra["source"] = "human"
+        self.regions = [r for r in self.regions if r["region_id"] != id_b]
+        self.regions.sort(key=lambda r: r["start"])
+        self._log_change("region", id_a, "merge", "merged_with", old_span, [ra["start"], ra["end"], id_b])
+
+    def delete_region(self, region_id: int) -> None:
+        reg = self._find_region(region_id)
+        if not reg:
+            return
+        self.regions = [r for r in self.regions if r["region_id"] != region_id]
+        self._log_change("region", region_id, "delete", "region", reg, None)
+
+    def add_region(self, start_s: float, end_s: float, label: str = "speech") -> int:
+        if label not in REGION_LABELS:
+            raise ValueError(f"Invalid region label: {label}")
+        s, e = round(float(start_s), 2), round(float(end_s), 2)
+        if e <= s + 0.10:
+            raise ValueError("Region end must exceed start by > 0.10 s")
+        new_id = max((r["region_id"] for r in self.regions), default=-1) + 1
+        reg = {"region_id": new_id, "start": s, "end": e, "label": label, "confidence": 1.0, "source": "human"}
+        self.regions.append(reg)
+        self.regions.sort(key=lambda r: r["start"])
+        self._log_change("region", new_id, "add", "region", None, reg)
+        return new_id
+
+    # ------------------------------------------------------------------
+    # Step 8 Segment Operations
+    # ------------------------------------------------------------------
+    def find_item(self, item_id: str) -> Optional[dict]:
+        for it in self.items:
+            if it["item_id"] == item_id:
+                return it
+        return None
+
+    def extract_preview_clip(self, start_s: float, end_s: float, tag: str = "preview") -> Path:
+        """Create a temporary 16 kHz mono WAV slice for UI playback (e.g. around cut points)."""
+        if not self.wav_path.is_file():
+            raise FileNotFoundError(f"Missing audio file: {self.wav_path}")
+        dst = self.tmp_dir / f"{tag}.wav"
+        return slice_wav_pcm16(self.wav_path, max(0.0, start_s), max(start_s + 0.05, end_s), dst)
+
+    def _reslice_item_wav(self, item: dict, old_file: str = "") -> None:
+        if item["source"] != "segment" or not self.wav_path.is_file():
+            return
+        new_id = make_seg_id(self.video_id, item["start"], item["end"])
+        new_file = f"{new_id}.wav"
+        self.seg_dir.mkdir(parents=True, exist_ok=True)
+        slice_wav_pcm16(self.wav_path, item["start"], item["end"], self.seg_dir / new_file)
+        if old_file and old_file != new_file:
+            (self.seg_dir / old_file).unlink(missing_ok=True)
+        item["item_id"] = new_id
+        item["file"] = new_file
+
+    def move_segment(self, item_id: str, new_start: float, new_end: float) -> str:
+        it = self.find_item(item_id)
+        if not it:
+            raise KeyError(f"Segment {item_id} not found")
+        ns, ne = round(float(new_start), 3), round(float(new_end), 3)
+        if ne <= ns + 0.5:
+            raise ValueError("Segment duration must be > 0.5 s")
+        old_vals = [it["start"], it["end"], it["item_id"]]
+        old_file = it.get("file", "")
+        it["start"] = ns
+        it["end"] = ne
+        it["duration"] = round(ne - ns, 3)
+        it["start_edge"] = "human"
+        it["end_edge"] = "human"
+        it["needs_check"] = False
+        it["edited_by"] = self.annotator
+        self._reslice_item_wav(it, old_file=old_file)
+        self.items.sort(key=lambda r: r["start"])
+        self._log_change("segment", item_id, "move", "bounds", old_vals, [ns, ne, it["item_id"]])
+        return it["item_id"]
+
+    def split_segment(self, item_id: str, split_s: float) -> Tuple[str, str]:
+        it = self.find_item(item_id)
+        if not it:
+            raise KeyError(f"Segment {item_id} not found")
+        sp = round(float(split_s), 3)
+        if not (it["start"] + 0.5 <= sp <= it["end"] - 0.5):
+            raise ValueError("Split point must leave >= 0.5 s on both sides")
+        old_end = it["end"]
+        old_file = it.get("file", "")
+
+        right = self._normalize_item(dict(it))
+        right["start"] = sp
+        right["end"] = old_end
+        right["duration"] = round(old_end - sp, 3)
+        right["start_edge"] = "human"
+        right["needs_check"] = False
+        right["final_transcript"] = ""
+        right["status"] = "no_asr" if right["label"] in ("music", "silence") else "needs_review"
+        right["transcript_source"] = ""
+        right["edited_by"] = self.annotator
+
+        it["end"] = sp
+        it["duration"] = round(sp - it["start"], 3)
+        it["end_edge"] = "human"
+        it["needs_check"] = False
+        it["final_transcript"] = ""
+        it["status"] = "no_asr" if it["label"] in ("music", "silence") else "needs_review"
+        it["transcript_source"] = ""
+        it["edited_by"] = self.annotator
+
+        self._reslice_item_wav(it, old_file="")
+        self._reslice_item_wav(right, old_file="")
+        if old_file and old_file not in (it.get("file"), right.get("file")):
+            (self.seg_dir / old_file).unlink(missing_ok=True)
+        self.items.append(right)
+        self.items.sort(key=lambda r: r["start"])
+        self._log_change("segment", item_id, "split", "split_s", [it["start"], old_end], [it["item_id"], right["item_id"], sp])
+        return it["item_id"], right["item_id"]
+
+    def merge_segments(self, id_a: str, id_b: str) -> str:
+        ia = self.find_item(id_a)
+        ib = self.find_item(id_b)
+        if not ia or not ib or id_a == id_b:
+            raise ValueError("Two distinct valid segments required")
+        if ia["start"] > ib["start"]:
+            ia, ib = ib, ia
+        old_files = [ia.get("file", ""), ib.get("file", "")]
+        old_span = [ia["start"], ia["end"], ib["start"], ib["end"]]
+
+        ia["start"] = min(ia["start"], ib["start"])
+        ia["end"] = max(ia["end"], ib["end"])
+        ia["duration"] = round(ia["end"] - ia["start"], 3)
+        ia["end_edge"] = ib.get("end_edge", "human")
+        ia["needs_check"] = bool(ia.get("needs_check") or ib.get("needs_check"))
+        ia["asr_a"] = " ".join(x for x in (ia.get("asr_a", ""), ib.get("asr_a", "")) if x).strip()
+        ia["asr_b"] = " ".join(x for x in (ia.get("asr_b", ""), ib.get("asr_b", "")) if x).strip()
+        ia["final_transcript"] = " ".join(
+            x for x in (ia.get("final_transcript", ""), ib.get("final_transcript", "")) if x
+        ).strip()
+        if ia["label"] not in ("music", "silence"):
+            ia["status"] = "needs_review"
+            ia["transcript_source"] = ""
+        ia["edited_by"] = self.annotator
+
+        self._reslice_item_wav(ia, old_file="")
+        for f in old_files:
+            if f and f != ia.get("file"):
+                (self.seg_dir / f).unlink(missing_ok=True)
+        self.items = [it for it in self.items if it["item_id"] != ib["item_id"]]
+        self.items.sort(key=lambda r: r["start"])
+        self._log_change("segment", id_a, "merge", "merged_with", old_span, [ia["item_id"], id_b])
+        return ia["item_id"]
+
+    def delete_segment(self, item_id: str) -> None:
+        it = self.find_item(item_id)
+        if not it:
+            return
+        if it.get("source") == "segment" and it.get("file"):
+            (self.seg_dir / it["file"]).unlink(missing_ok=True)
+            (self.seg_dir / f"{item_id}.txt").unlink(missing_ok=True)
+        self.items = [x for x in self.items if x["item_id"] != item_id]
+        self._log_change("segment", item_id, "delete", "segment", {"start": it["start"], "end": it["end"], "label": it["label"]}, None)
+
+    def add_segment(self, start_s: float, end_s: float, label: str = "speech") -> str:
+        if label not in SEGMENT_LABELS:
+            raise ValueError(f"Invalid segment label: {label}")
+        ns, ne = round(float(start_s), 3), round(float(end_s), 3)
+        if ne <= ns + 0.5:
+            raise ValueError("Segment duration must be > 0.5 s")
+        is_music = label == "music"
+        new_id = make_seg_id(self.video_id, ns, ne)
+        if self.find_item(new_id):
+            raise ValueError(f"Segment already exists at {ns:.3f}-{ne:.3f} s")
+        item = self._normalize_item(
+            {
+                "video_id": self.video_id,
+                "item_id": new_id,
+                "start": ns,
+                "end": ne,
+                "label": label,
+                "region_id": -1,
+                "region_confidence": 1.0,
+                "source": "segment" if not is_music else "human",
+                "start_edge": "human",
+                "end_edge": "human",
+                "needs_check": False,
+                "file": f"{new_id}.wav" if not is_music else "",
+                "status": "no_asr" if is_music else "needs_review",
+                "edited_by": self.annotator,
+            }
+        )
+        if not is_music and self.wav_path.is_file():
+            self._reslice_item_wav(item)
+        self.items.append(item)
+        self.items.sort(key=lambda r: r["start"])
+        self._log_change("segment", item["item_id"], "add", "segment", None, {"start": ns, "end": ne, "label": label})
+        return item["item_id"]
+
+    def set_segment_label(self, item_id: str, new_label: str) -> None:
+        if new_label not in SEGMENT_LABELS:
+            raise ValueError(f"Invalid segment label: {new_label}")
+        it = self.find_item(item_id)
+        if not it:
+            raise KeyError(f"Segment {item_id} not found")
+        old = it["label"]
+        if old == new_label:
+            return
+        it["label"] = new_label
+        it["edited_by"] = self.annotator
+        if new_label == "music":
+            it["status"] = "no_asr"
+        elif it["status"] == "no_asr":
+            it["status"] = "accepted" if it.get("final_transcript") else "needs_review"
+        self._log_change("segment", item_id, "relabel", "label", old, new_label)
+
+    def set_snr_label(self, item_id: str, new_snr_label: str) -> None:
+        if new_snr_label not in SNR_LABELS:
+            raise ValueError(f"Invalid SNR label: {new_snr_label}")
+        it = self.find_item(item_id)
+        if not it:
+            raise KeyError(f"Segment {item_id} not found")
+        old = it.get("snr_label", "")
+        if old == new_snr_label:
+            return
+        it["snr_label"] = new_snr_label
+        it["snr_source"] = "human_override"
+        it["edited_by"] = self.annotator
+        self._log_change("segment", item_id, "override_snr", "snr_label", old, new_snr_label)
+
+    def choose_transcript(self, item_id: str, mode: str, custom_text: str = "") -> None:
+        it = self.find_item(item_id)
+        if not it:
+            raise KeyError(f"Segment {item_id} not found")
+        old_status = it.get("status", "")
+        old_text = it.get("final_transcript", "")
+
+        if mode == "pick_a":
+            it["final_transcript"] = str(it.get("asr_a", "")).strip()
+            it["status"] = "accepted"
+            it["transcript_source"] = "human_pick_a"
+        elif mode == "pick_b":
+            it["final_transcript"] = str(it.get("asr_b", "")).strip()
+            it["status"] = "accepted"
+            it["transcript_source"] = "human_pick_b"
+        elif mode == "edit":
+            it["final_transcript"] = str(custom_text).strip()
+            it["status"] = "accepted"
+            it["transcript_source"] = "human_edit"
+        elif mode == "difficult":
+            it["final_transcript"] = ""
+            it["status"] = "difficult"
+            it["transcript_source"] = "human_difficult"
+        else:
+            raise ValueError(f"Unknown transcript action: {mode}")
+
+        it["edited_by"] = self.annotator
+        self._log_change(
+            "segment",
+            item_id,
+            f"transcript_{mode}",
+            "final_transcript",
+            {"status": old_status, "text": old_text},
+            {"status": it["status"], "text": it["final_transcript"], "source": it["transcript_source"]},
+        )
+
+    def set_dialect(self, item_id: str, new_dialect: str) -> None:
+        it = self.find_item(item_id)
+        if not it:
+            raise KeyError(f"Segment {item_id} not found")
+        old = it.get("dialect", "")
+        clean_d = new_dialect.strip()
+        if old == clean_d:
+            return
+        it["dialect"] = clean_d
+        it["edited_by"] = self.annotator
+        self._log_change("segment", item_id, "override_dialect", "dialect", old, clean_d)
+
+    def update_segment_metrics(self, item_id: str, metrics: dict) -> None:
+        it = self.find_item(item_id)
+        if not it:
+            return
+        for k, v in metrics.items():
+            if k in it:
+                it[k] = v
+        self.dirty = True
+
+    def add_review_seconds(self, seconds: float) -> None:
+        if seconds > 0:
+            self.review_seconds += float(seconds)
+
+    # ------------------------------------------------------------------
+    # Save / Resume / Step 7 Stats & Export
+    # ------------------------------------------------------------------
+    def save(self) -> None:
+        self.video_dir.mkdir(parents=True, exist_ok=True)
+        self.regions.sort(key=lambda r: r["start"])
+        self.items.sort(key=lambda r: r["start"])
+
+        _write_csv_dicts(self.regions_csv, self.regions, REGION_COLS)
+
+        seg_rows = []
+        for it in self.items:
+            if it.get("source") == "segment" or it["label"] in ("speech", "mixed"):
+                row = dict(it)
+                row["seg_id"] = it["item_id"]
+                seg_rows.append(row)
+        _write_csv_dicts(self.segments_csv, seg_rows, SEG_COLS)
+        _write_csv_dicts(self.corpus_csv, self.items, CORPUS_COLS)
+
+        self.stats_path.write_text(
+            json.dumps(
+                {
+                    "review_seconds": round(self.review_seconds, 1),
+                    "last_annotator": self.annotator,
+                    "last_saved": _now_iso(),
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        self.dirty = False
+
+    def compute_summary_stats(self) -> dict:
+        """Compute exact Step 7 summary table metrics + human override counts."""
+        dur_min = self.duration_sec / 60.0 if self.duration_sec > 0 else (
+            sum(max(0.0, r["end"] - r["start"]) for r in self.regions) / 60.0
+        )
+        sp_min = sum(r["end"] - r["start"] for r in self.regions if r["label"] == "speech") / 60.0
+        mu_min = sum(r["end"] - r["start"] for r in self.regions if r["label"] == "music") / 60.0
+        mx_min = sum(r["end"] - r["start"] for r in self.regions if r["label"] == "mixed") / 60.0
+        si_min = sum(r["end"] - r["start"] for r in self.regions if r["label"] == "silence") / 60.0
+
+        sp_items = [it for it in self.items if it["label"] in ("speech", "mixed")]
+        n_sp = len(sp_items)
+        snrs = [_to_float(it.get("snr_combined_db"), float("nan")) for it in sp_items]
+        snrs = [v for v in snrs if not math.isnan(v)]
+        mean_snr = round(sum(snrs) / len(snrs), 2) if snrs else 0.0
+
+        auto_acc = sum(
+            1 for it in sp_items
+            if it["status"] == "accepted" and str(it.get("transcript_source", "")) == "auto_agree"
+        )
+        hand_acc = sum(
+            1 for it in sp_items
+            if it["status"] == "accepted" and str(it.get("transcript_source", "")).startswith("human_")
+        )
+        difficult = sum(1 for it in sp_items if it["status"] == "difficult")
+        needs_rev = sum(1 for it in sp_items if it["status"] in ("needs_review", "pending"))
+
+        audit_count = len(self.read_audit_log())
+        review_min = self.review_seconds / 60.0
+        audio_hours = max(dur_min / 60.0, 1e-6)
+        return {
+            "video_id": self.video_id,
+            "duration_min": round(dur_min, 1),
+            "speech_min": round(sp_min, 1),
+            "music_min": round(mu_min, 1),
+            "mixed_min": round(mx_min, 1),
+            "silence_min": round(si_min, 1),
+            "total_segments": n_sp,
+            "mean_snr_db": mean_snr,
+            "accepted_auto_count": auto_acc,
+            "accepted_auto_pct": round(auto_acc / n_sp * 100.0, 1) if n_sp else 0.0,
+            "chosen_by_hand_count": hand_acc,
+            "chosen_by_hand_pct": round(hand_acc / n_sp * 100.0, 1) if n_sp else 0.0,
+            "difficult_count": difficult,
+            "difficult_pct": round(difficult / n_sp * 100.0, 1) if n_sp else 0.0,
+            "needs_review_count": needs_rev,
+            "human_changes_count": audit_count,
+            "review_minutes": round(review_min, 1),
+            "review_min_per_hour": round(review_min / audio_hours, 1) if dur_min > 0 else 0.0,
+        }
+
+    def export_final_deliverables(self, out_csv: Optional[Path] = None) -> dict:
+        """Save state, write Step 7 final CSV, and emit <seg_id>.txt per accepted WAV."""
+        self.save()
+        csv_path = Path(out_csv) if out_csv else (self.video_dir / f"{self.video_id}_corpus_final.csv")
+        _write_csv_dicts(csv_path, self.items, CORPUS_COLS)
+
+        self.seg_dir.mkdir(parents=True, exist_ok=True)
+        txt_written = 0
+        for it in self.items:
+            if it["status"] == "accepted" and str(it.get("final_transcript", "")).strip():
+                txt_path = self.seg_dir / f"{it['item_id']}.txt"
+                txt_path.write_text(str(it["final_transcript"]).strip() + "\n", encoding="utf-8")
+                txt_written += 1
+
+        return {
+            "csv_path": str(csv_path),
+            "txt_count": txt_written,
+            "stats": self.compute_summary_stats(),
+        }

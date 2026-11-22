@@ -1,0 +1,706 @@
+# gui/review_tab.py -- Step 8 Human Review, Audio Playback, Overrides & Step 7 Export
+import json
+from pathlib import Path
+from typing import List, Optional
+from PySide6.QtCore import Qt, QUrl, Signal
+from PySide6.QtGui import QColor, QKeySequence, QShortcut
+from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDoubleSpinBox,
+    QGridLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QPushButton,
+    QSplitter,
+    QTableWidget,
+    QTableWidgetItem,
+    QTextBrowser,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
+
+import env_manager
+from gui.workers import SubprocessWorker
+from project_state import (
+    CorpusProject,
+    SEGMENT_LABELS,
+    SNR_LABELS,
+    highlight_word_diffs,
+)
+
+
+class SummaryAuditDialog(QDialog):
+    """Display Step 7 video summary table metrics and full human audit trail."""
+
+    def __init__(self, project: CorpusProject, parent=None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(f"Step 7 Summary & Human Audit Log -- {project.video_id}")
+        self.resize(860, 600)
+        lay = QVBoxLayout(self)
+
+        stats = project.compute_summary_stats()
+        summary_html = (
+            f"<h3>Video Summary: {stats['video_id']}</h3>"
+            f"<p><b>Duration:</b> {stats['duration_min']} min | "
+            f"<b>Speech:</b> {stats['speech_min']} min | "
+            f"<b>Music:</b> {stats['music_min']} min | "
+            f"<b>Mixed:</b> {stats['mixed_min']} min | "
+            f"<b>Silence:</b> {stats['silence_min']} min</p>"
+            f"<p><b>Segments:</b> {stats['total_segments']} | "
+            f"<b>Mean SNR:</b> {stats['mean_snr_db']} dB | "
+            f"<b>Accepted (auto):</b> {stats['accepted_auto_count']} ({stats['accepted_auto_pct']}%) | "
+            f"<b>Chosen by hand:</b> {stats['chosen_by_hand_count']} ({stats['chosen_by_hand_pct']}%) | "
+            f"<b>Difficult:</b> {stats['difficult_count']} ({stats['difficult_pct']}%) | "
+            f"<b>Pending review:</b> {stats['needs_review_count']}</p>"
+            f"<p><b>Total Human Overrides Logged:</b> {stats['human_changes_count']} | "
+            f"<b>Review Time:</b> {stats['review_minutes']} min ({stats['review_min_per_hour']} min / hour of audio)</p>"
+        )
+        lbl = QLabel(summary_html)
+        lbl.setWordWrap(True)
+        lay.addWidget(lbl)
+
+        logs = project.read_audit_log()
+        tbl = QTableWidget(len(logs), 6)
+        tbl.setHorizontalHeaderLabels(["Timestamp", "Annotator", "Target", "Action", "Old", "New"])
+        tbl.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        tbl.setEditTriggers(QTableWidget.NoEditTriggers)
+        for i, entry in enumerate(reversed(logs)):
+            tbl.setItem(i, 0, QTableWidgetItem(str(entry.get("ts", ""))))
+            tbl.setItem(i, 1, QTableWidgetItem(str(entry.get("annotator", ""))))
+            tbl.setItem(i, 2, QTableWidgetItem(f"{entry.get('target_type')}:{entry.get('target_id')}"))
+            tbl.setItem(i, 3, QTableWidgetItem(f"{entry.get('action')} ({entry.get('field')})"))
+            tbl.setItem(i, 4, QTableWidgetItem(json.dumps(entry.get("old"), ensure_ascii=False)))
+            tbl.setItem(i, 5, QTableWidgetItem(json.dumps(entry.get("new"), ensure_ascii=False)))
+        lay.addWidget(tbl, 1)
+
+        btn_close = QPushButton("Close")
+        btn_close.clicked.connect(self.accept)
+        lay.addWidget(btn_close, alignment=Qt.AlignRight)
+
+
+class ReviewTab(QWidget):
+    """Step 8 human annotation, playback, boundary editing, SNR/ASR override, and export."""
+
+    project_modified = Signal()
+
+    def __init__(self, get_hf_token_cb=None, parent=None) -> None:
+        super().__init__(parent)
+        self._get_hf_token = get_hf_token_cb or (lambda: "")
+        self.project: Optional[CorpusProject] = None
+        self._filtered_items: List[dict] = []
+        self._current_id: Optional[str] = None
+        self._preview_idx = 0
+        self._worker: Optional[SubprocessWorker] = None
+
+        self._audio_out = QAudioOutput(self)
+        self._player = QMediaPlayer(self)
+        self._player.setAudioOutput(self._audio_out)
+
+        self._build_ui()
+        self._bind_shortcuts()
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setSpacing(8)
+
+        # Filter & progress bar
+        flt = QHBoxLayout()
+        flt.addWidget(QLabel("Status:"))
+        self.cmb_status = QComboBox()
+        self.cmb_status.addItems(["All", "needs_review", "difficult", "accepted", "pending", "no_asr"])
+        flt.addWidget(self.cmb_status)
+
+        flt.addWidget(QLabel("Label:"))
+        self.cmb_label_flt = QComboBox()
+        self.cmb_label_flt.addItems(["All", "speech", "mixed", "music"])
+        flt.addWidget(self.cmb_label_flt)
+
+        self.chk_forced = QCheckBox("Forced Cuts Only")
+        self.chk_snr_dis = QCheckBox("SNR Disagreements")
+        self.txt_search = QLineEdit()
+        self.txt_search.setPlaceholderText("Search seg_id, dialect, or transcript...")
+        flt.addWidget(self.chk_forced)
+        flt.addWidget(self.chk_snr_dis)
+        flt.addWidget(self.txt_search, 1)
+
+        for w in (self.cmb_status, self.cmb_label_flt):
+            w.currentTextChanged.connect(self.refresh_table)
+        self.chk_forced.toggled.connect(self.refresh_table)
+        self.chk_snr_dis.toggled.connect(self.refresh_table)
+        self.txt_search.textChanged.connect(self.refresh_table)
+        root.addLayout(flt)
+
+        self.lbl_progress = QLabel("No video loaded.")
+        root.addWidget(self.lbl_progress)
+
+        # Main horizontal splitter
+        split = QSplitter(Qt.Horizontal)
+
+        # Left: Segment list
+        self.table = QTableWidget(0, 8)
+        self.table.setHorizontalHeaderLabels(["Start", "End", "Dur", "Label", "SNR", "Status", "Dialect", "Flags"])
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(5, QHeaderView.Stretch)
+        self.table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.table.setSelectionMode(QTableWidget.SingleSelection)
+        self.table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.table.itemSelectionChanged.connect(self._on_row_selected)
+        split.addWidget(self.table)
+
+        # Right: Audio playback, overrides, and Arabic transcript editor
+        right = QWidget()
+        rlay = QVBoxLayout(right)
+
+        # Playback controls
+        play_box = QGroupBox("Audio Listening (Full Segment & Cut-Point Checks)")
+        play_lay = QHBoxLayout(play_box)
+        self.btn_play = QPushButton("Play Segment (Space)")
+        self.btn_stop = QPushButton("Stop")
+        self.btn_cut_start = QPushButton("Start Cut (+/-1.5s)")
+        self.btn_cut_end = QPushButton("End Cut (+/-1.5s)")
+        self.btn_play.clicked.connect(self._play_segment)
+        self.btn_stop.clicked.connect(self._stop_playback)
+        self.btn_cut_start.clicked.connect(lambda: self._play_cut("start"))
+        self.btn_cut_end.clicked.connect(lambda: self._play_cut("end"))
+        for b in (self.btn_play, self.btn_stop, self.btn_cut_start, self.btn_cut_end):
+            play_lay.addWidget(b)
+        rlay.addWidget(play_box)
+
+        # Segment Geometry & Metadata Overrides
+        meta_box = QGroupBox("Boundaries, Label, SNR & Dialect Overrides")
+        meta_lay = QGridLayout(meta_box)
+
+        meta_lay.addWidget(QLabel("Start (s):"), 0, 0)
+        self.spn_start = QDoubleSpinBox()
+        self.spn_start.setRange(0.0, 86400.0)
+        self.spn_start.setDecimals(3)
+        meta_lay.addWidget(self.spn_start, 0, 1)
+
+        meta_lay.addWidget(QLabel("End (s):"), 0, 2)
+        self.spn_end = QDoubleSpinBox()
+        self.spn_end.setRange(0.0, 86400.0)
+        self.spn_end.setDecimals(3)
+        meta_lay.addWidget(self.spn_end, 0, 3)
+
+        self.btn_move = QPushButton("Move Bounds")
+        self.btn_move.clicked.connect(self._move_segment)
+        meta_lay.addWidget(self.btn_move, 0, 4)
+
+        meta_lay.addWidget(QLabel("Split at (s):"), 1, 0)
+        self.spn_split = QDoubleSpinBox()
+        self.spn_split.setRange(0.0, 86400.0)
+        self.spn_split.setDecimals(3)
+        meta_lay.addWidget(self.spn_split, 1, 1)
+        self.btn_split = QPushButton("Split")
+        self.btn_merge = QPushButton("Merge Next")
+        self.btn_del = QPushButton("Delete")
+        self.btn_add = QPushButton("Add New")
+        self.btn_split.clicked.connect(self._split_segment)
+        self.btn_merge.clicked.connect(self._merge_next)
+        self.btn_del.clicked.connect(self._delete_segment)
+        self.btn_add.clicked.connect(self._add_segment)
+        meta_lay.addWidget(self.btn_split, 1, 2)
+        meta_lay.addWidget(self.btn_merge, 1, 3)
+        row_da = QHBoxLayout()
+        row_da.addWidget(self.btn_del)
+        row_da.addWidget(self.btn_add)
+        meta_lay.addLayout(row_da, 1, 4)
+
+        meta_lay.addWidget(QLabel("Class Label:"), 2, 0)
+        self.cmb_seg_lbl = QComboBox()
+        self.cmb_seg_lbl.addItems(SEGMENT_LABELS)
+        self.btn_seg_lbl = QPushButton("Set Label")
+        self.btn_seg_lbl.clicked.connect(self._set_label)
+        meta_lay.addWidget(self.cmb_seg_lbl, 2, 1)
+        meta_lay.addWidget(self.btn_seg_lbl, 2, 2)
+
+        meta_lay.addWidget(QLabel("SNR Override:"), 2, 3)
+        snr_row = QHBoxLayout()
+        self.cmb_snr = QComboBox()
+        self.cmb_snr.addItems(SNR_LABELS)
+        self.btn_snr = QPushButton("Set SNR")
+        self.btn_snr.clicked.connect(self._set_snr)
+        snr_row.addWidget(self.cmb_snr)
+        snr_row.addWidget(self.btn_snr)
+        meta_lay.addLayout(snr_row, 2, 4)
+
+        self.lbl_snr_detail = QLabel("SNR details: -")
+        meta_lay.addWidget(self.lbl_snr_detail, 3, 0, 1, 3)
+
+        d_row = QHBoxLayout()
+        d_row.addWidget(QLabel("Dialect:"))
+        self.txt_dialect = QLineEdit()
+        self.txt_dialect.setMaximumWidth(90)
+        self.btn_dialect = QPushButton("Set")
+        self.btn_dialect.clicked.connect(self._set_dialect)
+        self.btn_re_snr = QPushButton("Re-score SNR")
+        self.btn_re_asr = QPushButton("Re-run ASR")
+        self.btn_re_snr.clicked.connect(self._rescore_snr)
+        self.btn_re_asr.clicked.connect(self._rerun_asr)
+        for w in (self.txt_dialect, self.btn_dialect, self.btn_re_snr, self.btn_re_asr):
+            d_row.addWidget(w)
+        meta_lay.addLayout(d_row, 3, 3, 1, 2)
+        rlay.addWidget(meta_box)
+
+        # Dual ASR Comparison & Arabic Transcript Editor
+        asr_box = QGroupBox("Dual ASR Comparison (Word Diffs Highlighted) & Transcript Selection")
+        asr_lay = QVBoxLayout(asr_box)
+
+        self.lbl_metrics = QLabel("WER: - | CER: - | Word Diff: - | Status: -")
+        asr_lay.addWidget(self.lbl_metrics)
+
+        diff_row = QHBoxLayout()
+        col_a = QVBoxLayout()
+        col_a.addWidget(QLabel("ASR-A (Cohere INT4):"))
+        self.view_a = QTextBrowser()
+        self.view_a.setMaximumHeight(95)
+        col_a.addWidget(self.view_a)
+        col_b = QVBoxLayout()
+        col_b.addWidget(QLabel("ASR-B (Audar Flash):"))
+        self.view_b = QTextBrowser()
+        self.view_b.setMaximumHeight(95)
+        col_b.addWidget(self.view_b)
+        diff_row.addLayout(col_a)
+        diff_row.addLayout(col_b)
+        asr_lay.addLayout(diff_row)
+
+        pick_row = QHBoxLayout()
+        self.btn_pick_a = QPushButton("Choose A (Ctrl+1)")
+        self.btn_pick_b = QPushButton("Choose B (Ctrl+2)")
+        self.btn_diff = QPushButton("Mark Difficult (Ctrl+3)")
+        self.btn_pick_a.clicked.connect(lambda: self._choose("pick_a"))
+        self.btn_pick_b.clicked.connect(lambda: self._choose("pick_b"))
+        self.btn_diff.clicked.connect(lambda: self._choose("difficult"))
+        for b in (self.btn_pick_a, self.btn_pick_b, self.btn_diff):
+            pick_row.addWidget(b)
+        asr_lay.addLayout(pick_row)
+
+        asr_lay.addWidget(QLabel("Final Transcript (editable RTL Arabic):"))
+        self.txt_final = QTextEdit()
+        self.txt_final.setLayoutDirection(Qt.RightToLeft)
+        self.txt_final.setMaximumHeight(90)
+        asr_lay.addWidget(self.txt_final)
+
+        save_row = QHBoxLayout()
+        self.btn_save_edit = QPushButton("Accept Custom Edit (Ctrl+Return)")
+        self.btn_save_edit.clicked.connect(lambda: self._choose("edit"))
+        save_row.addWidget(self.btn_save_edit)
+        save_row.addStretch(1)
+        asr_lay.addLayout(save_row)
+
+        rlay.addWidget(asr_box, 1)
+
+        # Bottom Save / Summary / Export row
+        bot = QHBoxLayout()
+        self.btn_save_proj = QPushButton("Save Progress (Ctrl+S)")
+        self.btn_summary = QPushButton("Step 7 Summary & Audit Log")
+        self.btn_export = QPushButton("Export Final CSV & .txt Deliverables")
+        self.btn_save_proj.clicked.connect(self._save_project)
+        self.btn_summary.clicked.connect(self._show_summary)
+        self.btn_export.clicked.connect(self._export_all)
+        for b in (self.btn_save_proj, self.btn_summary, self.btn_export):
+            bot.addWidget(b)
+        rlay.addLayout(bot)
+
+        split.addWidget(right)
+        split.setStretchFactor(0, 4)
+        split.setStretchFactor(1, 5)
+        root.addWidget(split, 1)
+
+    def _bind_shortcuts(self) -> None:
+        QShortcut(QKeySequence("Ctrl+1"), self, activated=lambda: self._choose("pick_a"))
+        QShortcut(QKeySequence("Ctrl+2"), self, activated=lambda: self._choose("pick_b"))
+        QShortcut(QKeySequence("Ctrl+3"), self, activated=lambda: self._choose("difficult"))
+        QShortcut(QKeySequence("Ctrl+Return"), self, activated=lambda: self._choose("edit"))
+        QShortcut(QKeySequence(Qt.Key_Space), self, activated=self._toggle_play)
+
+    def set_project(self, project: Optional[CorpusProject]) -> None:
+        self._stop_playback()
+        self.project = project
+        self._current_id = None
+        if project is None:
+            self.table.setRowCount(0)
+            self.lbl_progress.setText("No video loaded.")
+            return
+        max_dur = max(60.0, project.duration_sec)
+        self.spn_start.setMaximum(max_dur)
+        self.spn_end.setMaximum(max_dur)
+        self.spn_split.setMaximum(max_dur)
+        self.refresh_table()
+
+    def refresh_table(self) -> None:
+        if not self.project:
+            return
+        st_flt = self.cmb_status.currentText()
+        lb_flt = self.cmb_label_flt.currentText()
+        forced_only = self.chk_forced.isChecked()
+        dis_only = self.chk_snr_dis.isChecked()
+        q = self.txt_search.text().strip().lower()
+
+        filtered = []
+        for it in self.project.items:
+            if st_flt != "All" and it["status"] != st_flt:
+                continue
+            if lb_flt != "All" and it["label"] != lb_flt:
+                continue
+            if forced_only and not it["needs_check"]:
+                continue
+            if dis_only and not it["snr_disagree"]:
+                continue
+            if q:
+                hay = f"{it['item_id']} {it.get('dialect', '')} {it.get('asr_a', '')} {it.get('asr_b', '')} {it.get('final_transcript', '')}".lower()
+                if q not in hay:
+                    continue
+            filtered.append(it)
+
+        self._filtered_items = filtered
+        self.table.blockSignals(True)
+        self.table.setRowCount(len(filtered))
+        sel_row = -1
+        for i, it in enumerate(filtered):
+            if it["item_id"] == self._current_id:
+                sel_row = i
+            flags = []
+            if it["needs_check"]:
+                flags.append("FORCED")
+            if it["snr_disagree"]:
+                flags.append("SNR!")
+            if it.get("edited_by"):
+                flags.append("EDITED")
+
+            snr_txt = f"{it['snr_combined_db']} ({it['snr_label']})" if it.get("snr_combined_db", "") != "" else it.get("snr_label", "-")
+            vals = [
+                f"{it['start']:.2f}",
+                f"{it['end']:.2f}",
+                f"{it['duration']:.2f}",
+                it["label"],
+                str(snr_txt),
+                it["status"],
+                str(it.get("dialect", "") or "-"),
+                ",".join(flags),
+            ]
+            for col_i, txt in enumerate(vals):
+                cell = QTableWidgetItem(txt)
+                if col_i == 5:
+                    if txt == "accepted":
+                        cell.setForeground(QColor("#15803D"))
+                    elif txt == "needs_review":
+                        cell.setForeground(QColor("#B45309"))
+                    elif txt == "difficult":
+                        cell.setForeground(QColor("#B91C1C"))
+                self.table.setItem(i, col_i, cell)
+
+        if sel_row >= 0:
+            self.table.selectRow(sel_row)
+        elif filtered:
+            self.table.selectRow(0)
+        self.table.blockSignals(False)
+
+        if filtered and sel_row < 0:
+            self._load_item(filtered[0]["item_id"])
+        stats = self.project.compute_summary_stats()
+        self.lbl_progress.setText(
+            f"Showing {len(filtered)} / {len(self.project.items)} items  |  "
+            f"Auto-Accepted: {stats['accepted_auto_count']} ({stats['accepted_auto_pct']}%)  |  "
+            f"Chosen by Hand: {stats['chosen_by_hand_count']} ({stats['chosen_by_hand_pct']}%)  |  "
+            f"Needs Review: {stats['needs_review_count']}  |  "
+            f"Difficult: {stats['difficult_count']} ({stats['difficult_pct']}%)  |  "
+            f"Audit Edits: {stats['human_changes_count']}"
+        )
+
+    def _on_row_selected(self) -> None:
+        rows = self.table.selectionModel().selectedRows()
+        if not rows:
+            return
+        idx = rows[0].row()
+        if 0 <= idx < len(self._filtered_items):
+            self._load_item(self._filtered_items[idx]["item_id"])
+
+    def _load_item(self, item_id: str) -> None:
+        if not self.project:
+            return
+        it = self.project.find_item(item_id)
+        if not it:
+            return
+        self._current_id = item_id
+        self.spn_start.setValue(it["start"])
+        self.spn_end.setValue(it["end"])
+        self.spn_split.setValue(round((it["start"] + it["end"]) / 2.0, 3))
+        if it["label"] in SEGMENT_LABELS:
+            self.cmb_seg_lbl.setCurrentText(it["label"])
+        if it.get("snr_label") in SNR_LABELS:
+            self.cmb_snr.setCurrentText(it["snr_label"])
+        self.txt_dialect.setText(str(it.get("dialect", "")))
+
+        self.lbl_snr_detail.setText(
+            f"SNR: Energy={it.get('snr_energy_db', '-')}, WADA={it.get('snr_wada_db', '-')}, "
+            f"SQUIM={it.get('snr_squim_db', '-')} | Combined={it.get('snr_combined_db', '-')} "
+            f"({it.get('snr_source', '-')}) | Edges: {it.get('start_edge', '')}..{it.get('end_edge', '')}"
+        )
+        self.lbl_metrics.setText(
+            f"Item: {it['item_id']} | WER: {it.get('wer', '-')} | CER: {it.get('cer', '-')} | "
+            f"Word Diff: {it.get('word_diff', '-')} | Status: {it['status']} ({it.get('transcript_source', '')})"
+        )
+
+        ha, hb = highlight_word_diffs(str(it.get("asr_a", "")), str(it.get("asr_b", "")))
+        self.view_a.setHtml(ha)
+        self.view_b.setHtml(hb)
+        seed_text = str(it.get("final_transcript") or it.get("asr_a") or "")
+        self.txt_final.setPlainText(seed_text)
+
+    def _toggle_play(self) -> None:
+        if self.txt_final.hasFocus() or self.txt_search.hasFocus():
+            return
+        if self._player.playbackState() == QMediaPlayer.PlayingState:
+            self._stop_playback()
+        else:
+            self._play_segment()
+
+    def _play_segment(self) -> None:
+        if not self.project or not self._current_id:
+            return
+        it = self.project.find_item(self._current_id)
+        if not it:
+            return
+        self._stop_playback()
+        seg_wav = self.project.seg_dir / str(it.get("file", ""))
+        if seg_wav.is_file():
+            clip = seg_wav
+        else:
+            self._preview_idx = (self._preview_idx + 1) % 2
+            clip = self.project.extract_preview_clip(it["start"], it["end"], tag=f"seg_prev_{self._preview_idx}")
+        self._player.setSource(QUrl.fromLocalFile(str(clip)))
+        self._player.play()
+
+    def _play_cut(self, side: str) -> None:
+        if not self.project or not self._current_id:
+            return
+        it = self.project.find_item(self._current_id)
+        if not it:
+            return
+        self._stop_playback()
+        cut_t = it["start"] if side == "start" else it["end"]
+        self._preview_idx = (self._preview_idx + 1) % 2
+        clip = self.project.extract_preview_clip(
+            max(0.0, cut_t - 1.5), cut_t + 1.5, tag=f"cut_{side}_{self._preview_idx}"
+        )
+        self._player.setSource(QUrl.fromLocalFile(str(clip)))
+        self._player.play()
+
+    def _stop_playback(self) -> None:
+        self._player.stop()
+        self._player.setSource(QUrl())
+
+    def _move_segment(self) -> None:
+        if not self.project or not self._current_id:
+            return
+        try:
+            new_id = self.project.move_segment(self._current_id, self.spn_start.value(), self.spn_end.value())
+            self._current_id = new_id
+            self.refresh_table()
+            self.project_modified.emit()
+        except Exception as exc:
+            QMessageBox.warning(self, "Move Segment", str(exc))
+
+    def _split_segment(self) -> None:
+        if not self.project or not self._current_id:
+            return
+        try:
+            left_id, _ = self.project.split_segment(self._current_id, self.spn_split.value())
+            self._current_id = left_id
+            self.refresh_table()
+            self.project_modified.emit()
+        except Exception as exc:
+            QMessageBox.warning(self, "Split Segment", str(exc))
+
+    def _merge_next(self) -> None:
+        if not self.project or not self._current_id:
+            return
+        items = self.project.items
+        idx = next((i for i, x in enumerate(items) if x["item_id"] == self._current_id), -1)
+        if idx < 0 or idx + 1 >= len(items):
+            QMessageBox.information(self, "Merge Segment", "Select a segment with a following neighbor.")
+            return
+        try:
+            new_id = self.project.merge_segments(items[idx]["item_id"], items[idx + 1]["item_id"])
+            self._current_id = new_id
+            self.refresh_table()
+            self.project_modified.emit()
+        except Exception as exc:
+            QMessageBox.warning(self, "Merge Segment", str(exc))
+
+    def _delete_segment(self) -> None:
+        if not self.project or not self._current_id:
+            return
+        self._stop_playback()
+        self.project.delete_segment(self._current_id)
+        self._current_id = None
+        self.refresh_table()
+        self.project_modified.emit()
+
+    def _add_segment(self) -> None:
+        if not self.project:
+            return
+        try:
+            new_id = self.project.add_segment(
+                self.spn_start.value(), self.spn_end.value(), self.cmb_seg_lbl.currentText()
+            )
+            self._current_id = new_id
+            self.refresh_table()
+            self.project_modified.emit()
+        except Exception as exc:
+            QMessageBox.warning(self, "Add Segment", str(exc))
+
+    def _set_label(self) -> None:
+        if not self.project or not self._current_id:
+            return
+        self.project.set_segment_label(self._current_id, self.cmb_seg_lbl.currentText())
+        self.refresh_table()
+        self.project_modified.emit()
+
+    def _set_snr(self) -> None:
+        if not self.project or not self._current_id:
+            return
+        self.project.set_snr_label(self._current_id, self.cmb_snr.currentText())
+        self.refresh_table()
+        self.project_modified.emit()
+
+    def _set_dialect(self) -> None:
+        if not self.project or not self._current_id:
+            return
+        self.project.set_dialect(self._current_id, self.txt_dialect.text())
+        self.refresh_table()
+        self.project_modified.emit()
+
+    def _choose(self, mode: str) -> None:
+        if not self.project or not self._current_id:
+            return
+        custom = self.txt_final.toPlainText() if mode == "edit" else ""
+        self.project.choose_transcript(self._current_id, mode, custom_text=custom)
+        # Advance to next review item cleanly if user is filtering to pending/needs_review
+        cur_id = self._current_id
+        self.refresh_table()
+        if self.project.find_item(cur_id):
+            self._load_item(cur_id)
+        self.project_modified.emit()
+
+    def _rescore_snr(self) -> None:
+        if not self.project or not self._current_id:
+            return
+        it = self.project.find_item(self._current_id)
+        if not it or it["label"] == "music":
+            return
+        py = env_manager.venv_python()
+        if not py.is_file():
+            QMessageBox.warning(self, "Setup Required", "Install .venv dependencies in Setup tab first.")
+            return
+        seg_wav = self.project.seg_dir / str(it.get("file", ""))
+        if not seg_wav.is_file():
+            seg_wav = self.project.extract_preview_clip(it["start"], it["end"], tag="snr_tmp")
+        sroot = env_manager.get_script_root()
+        code = (
+            f"import json, sys, soundfile as sf; sys.path.insert(0, {json.dumps(str(sroot))}); "
+            "import snr; from silero_vad import load_silero_vad; "
+            f"x, _ = sf.read({json.dumps(str(seg_wav))}, dtype='float32'); "
+            "sq, dev = snr.load_squim(); "
+            f"res = snr.score_segment(x, label={json.dumps(it['label'])}, vad=load_silero_vad(), squim_model=sq, device=dev); "
+            "print('__JSON__:' + json.dumps(res))"
+        )
+        self._run_single_helper(code, self._current_id)
+
+    def _rerun_asr(self) -> None:
+        if not self.project or not self._current_id:
+            return
+        it = self.project.find_item(self._current_id)
+        if not it or it["label"] == "music":
+            return
+        py = env_manager.venv_python()
+        if not py.is_file():
+            QMessageBox.warning(self, "Setup Required", "Install .venv dependencies in Setup tab first.")
+            return
+        seg_wav = self.project.seg_dir / str(it.get("file", ""))
+        if not seg_wav.is_file():
+            seg_wav = self.project.extract_preview_clip(it["start"], it["end"], tag="asr_tmp")
+        sroot = env_manager.get_script_root()
+        code = (
+            f"import json, sys; sys.path.insert(0, {json.dumps(str(sroot))}); "
+            "import asr; from dialect import Adi20DialectTagger; "
+            "ba = asr.create_backend(asr.DEFAULT_MODEL_A); ta = ba.transcribe_file(__import__('pathlib').Path("
+            f"{json.dumps(str(seg_wav))})); ba.unload(); "
+            "bb = asr.create_backend(asr.DEFAULT_MODEL_B); tb = bb.transcribe_file(__import__('pathlib').Path("
+            f"{json.dumps(str(seg_wav))})); bb.unload(); "
+            "comp = asr.compare_transcripts(ta, tb); "
+            "dt = Adi20DialectTagger(); dr = dt.predict_file("
+            f"{json.dumps(str(seg_wav))}); dt.unload(); "
+            "out = dict(asr_a=ta, asr_b=tb, **comp, **dr); "
+            "print('__JSON__:' + json.dumps(out, ensure_ascii=False))"
+        )
+        self._run_single_helper(code, self._current_id)
+
+    def _run_single_helper(self, code: str, target_id: str) -> None:
+        if self._worker is not None and self._worker.isRunning():
+            return
+        sroot = env_manager.get_script_root()
+        env = env_manager.build_pipeline_env(hf_token=self._get_hf_token())
+        lines: List[str] = []
+        self._worker = SubprocessWorker(
+            [[str(env_manager.venv_python()), "-c", code]],
+            cwd=str(sroot),
+            env=env,
+            parent=self,
+        )
+        self._worker.log_line.connect(lines.append)
+
+        def _done(ok: bool, msg: str) -> None:
+            self.btn_re_snr.setEnabled(True)
+            self.btn_re_asr.setEnabled(True)
+            if not ok or not lines or not self.project:
+                QMessageBox.warning(self, "Segment Recalculation", msg)
+                return
+            json_lines = [ln[len("__JSON__:"):] for ln in lines if ln.startswith("__JSON__:")]
+            raw_json = json_lines[-1] if json_lines else lines[-1]
+            try:
+                metrics = json.loads(raw_json)
+                self.project.update_segment_metrics(target_id, metrics)
+                self.refresh_table()
+                self._load_item(target_id)
+                self.project_modified.emit()
+            except Exception as exc:
+                QMessageBox.warning(self, "Parse Error", f"{exc}\n{raw_json}")
+
+        self.btn_re_snr.setEnabled(False)
+        self.btn_re_asr.setEnabled(False)
+        self._worker.finished_ok.connect(_done)
+        self._worker.start()
+
+    def _save_project(self) -> None:
+        if not self.project:
+            return
+        self.project.save()
+        self.project_modified.emit()
+        QMessageBox.information(self, "Saved", f"Saved progress to {self.project.corpus_csv}")
+
+    def _show_summary(self) -> None:
+        if not self.project:
+            return
+        SummaryAuditDialog(self.project, parent=self).exec()
+
+    def _export_all(self) -> None:
+        if not self.project:
+            return
+        res = self.project.export_final_deliverables()
+        self.project_modified.emit()
+        QMessageBox.information(
+            self,
+            "Export Complete",
+            f"Final Corpus CSV:\n{res['csv_path']}\n\n"
+            f"Exported {res['txt_count']} matching .txt files beside segment .wav files.",
+        )
