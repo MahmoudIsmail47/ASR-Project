@@ -73,6 +73,9 @@ def _compute_silero_vad_mask(y: np.ndarray, n_frames: int) -> Optional[np.ndarra
 
 def compute_scores(wav, device: Optional[str] = None, chunk_s: int = 30, ctx_s: int = 2):
     """Run PANNs SED (Speech, Music, Singing), frame energy, and Silero VAD mask."""
+    import env_manager
+
+    ckpt_path = env_manager.ensure_panns_assets()
     from panns_inference import SoundEventDetection, labels
 
     device = device or default_device()
@@ -85,7 +88,7 @@ def compute_scores(wav, device: Optional[str] = None, chunk_s: int = 30, ctx_s: 
     rms = librosa.feature.rms(y=y, frame_length=1024, hop_length=160)[0]
     db = 20.0 * np.log10(rms + 1e-8)
 
-    sed = SoundEventDetection(checkpoint_path=None, device=device)
+    sed = SoundEventDetection(checkpoint_path=str(ckpt_path), device=device)
     SP, MU = labels.index("Speech"), labels.index("Music")
     SG = labels.index("Singing") if "Singing" in labels else None
 

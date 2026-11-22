@@ -218,8 +218,8 @@ class SetupTab(QWidget):
         dep_lay.addWidget(self.dep_table)
         root.addWidget(dep_box)
 
-        # Card 3: Model caches (all default models are open / non-gated)
-        mod_box = QGroupBox("Model Checkpoints (All Open / Non-Gated)")
+        # Card 3: Model caches
+        mod_box = QGroupBox("Model Checkpoints")
         mod_box.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
         mod_lay = QVBoxLayout(mod_box)
         chips_row = QHBoxLayout()
@@ -256,7 +256,7 @@ class SetupTab(QWidget):
 
     def selected_cuda_tag(self) -> str:
         if self.rb_gpu.isChecked():
-            return str(self.cmb_cuda.currentData() or "cu124")
+            return str(self.cmb_cuda.currentData() or "cu128")
         return "cpu"
 
     def _on_compute_mode_toggled(self) -> None:
@@ -268,6 +268,8 @@ class SetupTab(QWidget):
             "Download PyTorch (CUDA)" if is_gpu else "Download PyTorch (CPU)"
         )
         self._update_vram_banner()
+        if self._env_info:
+            self._render_dep_table(self._env_info)
         self.compute_mode_changed.emit(self.selected_device())
 
     def _update_vram_banner(self) -> None:
@@ -306,9 +308,13 @@ class SetupTab(QWidget):
         self.lbl_venv_path.setText(info["venv_dir"])
 
         gpu = info["gpu"]
+        torch_ver = info.get("torch_version", "")
         if info["torch_cuda_ready"]:
-            cuda_badge = "PyTorch CUDA active"
+            cuda_badge = f"PyTorch CUDA active (torch {torch_ver})" if torch_ver else "PyTorch CUDA active"
             cuda_col = "#4ADE80"
+        elif gpu["has_nvidia"] and torch_ver:
+            cuda_badge = f"CPU PyTorch ({torch_ver}) — Switch to CUDA"
+            cuda_col = "#FBBF24"
         elif gpu["has_nvidia"]:
             cuda_badge = "PyTorch CUDA not ready"
             cuda_col = "#FBBF24"
@@ -318,7 +324,9 @@ class SetupTab(QWidget):
         self.lbl_cuda_badge.setText(cuda_badge)
         self.lbl_cuda_badge.setStyleSheet(f"font-weight:700;color:{cuda_col};")
         vram_txt = f"{gpu['vram_mb']} MB VRAM" if gpu["vram_mb"] > 0 else "CPU"
-        self.lbl_gpu_detail.setText(f"{gpu['name']} ({vram_txt})")
+        drv_cuda = gpu.get("driver_cuda", "")
+        drv_suffix = f" | Driver CUDA {drv_cuda}" if drv_cuda else ""
+        self.lbl_gpu_detail.setText(f"{gpu['name']} ({vram_txt}{drv_suffix})")
 
         ff = info["ffmpeg"]
         ff_ok = bool(ff["found"])
@@ -330,6 +338,11 @@ class SetupTab(QWidget):
 
         if not self._mode_initialized:
             self._mode_initialized = True
+            rec_cuda = gpu.get("recommended_cuda", "")
+            if rec_cuda and rec_cuda != "cpu":
+                c_idx = self.cmb_cuda.findData(rec_cuda)
+                if c_idx >= 0:
+                    self.cmb_cuda.setCurrentIndex(c_idx)
             self.rb_gpu.blockSignals(True)
             self.rb_cpu.blockSignals(True)
             self.rb_gpu.setChecked(bool(gpu["has_nvidia"]))
@@ -340,34 +353,7 @@ class SetupTab(QWidget):
         else:
             self._update_vram_banner()
 
-        groups = info["groups"]
-        self.dep_table.setRowCount(len(groups))
-        table_h = 38 * max(1, len(groups)) + 38
-        self.dep_table.setMinimumHeight(table_h)
-        self.dep_table.setMaximumHeight(table_h + 6)
-        for row_idx, (gk, ginfo) in enumerate(groups.items()):
-            self.dep_table.setRowHeight(row_idx, 38)
-            self.dep_table.setItem(row_idx, 0, QTableWidgetItem(ginfo["title"]))
-            status_item = QTableWidgetItem("READY" if ginfo["ready"] else "MISSING")
-            status_item.setForeground(QColor("#4ADE80" if ginfo["ready"] else "#F87171"))
-            fnt = status_item.font()
-            fnt.setBold(True)
-            status_item.setFont(fnt)
-            self.dep_table.setItem(row_idx, 1, status_item)
-            miss_txt = "-" if not ginfo["missing"] else ", ".join(ginfo["missing"])
-            self.dep_table.setItem(row_idx, 2, QTableWidgetItem(miss_txt))
-
-            cell_wrap = QWidget()
-            cell_wrap.setStyleSheet("background: transparent;")
-            c_lay = QHBoxLayout(cell_wrap)
-            c_lay.setContentsMargins(6, 4, 6, 4)
-            btn = QPushButton("Reinstall" if ginfo["ready"] else "Install")
-            set_prop(btn, "tablebtn", "true")
-            if not ginfo["ready"]:
-                set_prop(btn, "variant", "primary")
-            btn.clicked.connect(lambda _=False, key=gk: self._install_group(key))
-            c_lay.addWidget(btn)
-            self.dep_table.setCellWidget(row_idx, 3, cell_wrap)
+        self._render_dep_table(info)
 
         for key, chip in self._model_chips.items():
             ok = bool(info["models"].get(key, False))
@@ -375,6 +361,55 @@ class SetupTab(QWidget):
             set_prop(chip, "chip", "cached" if ok else "missing")
 
         self.environment_changed.emit(info)
+
+    def _render_dep_table(self, info: dict) -> None:
+        gpu = info.get("gpu", {})
+        groups = info["groups"]
+        self.dep_table.setRowCount(len(groups))
+        table_h = 38 * max(1, len(groups)) + 38
+        self.dep_table.setMinimumHeight(table_h)
+        self.dep_table.setMaximumHeight(table_h + 6)
+        need_cuda_swap = (
+            self.selected_device() == "cuda"
+            and bool(gpu.get("has_nvidia"))
+            and groups.get("pytorch", {}).get("ready", False)
+            and not info.get("torch_cuda_ready", False)
+        )
+        for row_idx, (gk, ginfo) in enumerate(groups.items()):
+            self.dep_table.setRowHeight(row_idx, 38)
+            self.dep_table.setItem(row_idx, 0, QTableWidgetItem(ginfo["title"]))
+
+            if gk == "pytorch" and need_cuda_swap:
+                status_txt, status_col = "CPU ONLY", "#FBBF24"
+                miss_txt = "CUDA build needed (click Install CUDA)"
+                btn_txt, btn_primary = "Install CUDA", True
+            else:
+                ready = ginfo["ready"]
+                status_txt = "READY" if ready else "MISSING"
+                status_col = "#4ADE80" if ready else "#F87171"
+                miss_txt = "-" if not ginfo["missing"] else ", ".join(ginfo["missing"])
+                btn_txt = "Reinstall" if ready else "Install"
+                btn_primary = not ready
+
+            status_item = QTableWidgetItem(status_txt)
+            status_item.setForeground(QColor(status_col))
+            fnt = status_item.font()
+            fnt.setBold(True)
+            status_item.setFont(fnt)
+            self.dep_table.setItem(row_idx, 1, status_item)
+            self.dep_table.setItem(row_idx, 2, QTableWidgetItem(miss_txt))
+
+            cell_wrap = QWidget()
+            cell_wrap.setStyleSheet("background: transparent;")
+            c_lay = QHBoxLayout(cell_wrap)
+            c_lay.setContentsMargins(6, 4, 6, 4)
+            btn = QPushButton(btn_txt)
+            set_prop(btn, "tablebtn", "true")
+            if btn_primary:
+                set_prop(btn, "variant", "primary")
+            btn.clicked.connect(lambda _=False, key=gk: self._install_group(key))
+            c_lay.addWidget(btn)
+            self.dep_table.setCellWidget(row_idx, 3, cell_wrap)
 
     def _run_commands(self, commands, post_hook=None) -> None:
         if self._worker is not None and self._worker.isRunning():
@@ -422,9 +457,13 @@ class SetupTab(QWidget):
             QMessageBox.information(self, "Create .venv First", "Click '1. Create / Repair .venv' first.")
             return
         cuda_tag = self.selected_cuda_tag()
-        cmd = env_manager.build_install_command(group_key, cuda_tag=cuda_tag)
+        cmds = env_manager.build_install_commands(
+            group_key,
+            cuda_tag=cuda_tag,
+            force_reinstall=(group_key == "pytorch"),
+        )
         hook = env_manager.ensure_ffmpeg_shim if group_key == "core" else None
-        self._run_commands([cmd], post_hook=hook)
+        self._run_commands(cmds, post_hook=hook)
 
     def _install_all(self) -> None:
         cmds = []
@@ -440,9 +479,23 @@ class SetupTab(QWidget):
 
         cuda_tag = self.selected_cuda_tag()
         groups = self._env_info.get("groups", {})
+        need_cuda_swap = (
+            self.selected_device() == "cuda"
+            and bool(self._env_info.get("gpu", {}).get("has_nvidia"))
+            and not bool(self._env_info.get("torch_cuda_ready"))
+        )
         for gk in env_manager.DEPENDENCY_GROUPS:
-            if not py.is_file() or not groups.get(gk, {}).get("ready", False):
-                cmds.append(env_manager.build_install_command(gk, cuda_tag=cuda_tag))
+            if gk == "pytorch":
+                if not py.is_file() or not groups.get(gk, {}).get("ready", False) or need_cuda_swap:
+                    cmds.extend(
+                        env_manager.build_install_commands(
+                            gk,
+                            cuda_tag=cuda_tag,
+                            force_reinstall=need_cuda_swap or groups.get(gk, {}).get("ready", False),
+                        )
+                    )
+            elif not py.is_file() or not groups.get(gk, {}).get("ready", False):
+                cmds.extend(env_manager.build_install_commands(gk, cuda_tag=cuda_tag))
         if not cmds:
             env_manager.ensure_ffmpeg_shim()
             self.refresh_status()
@@ -468,4 +521,4 @@ class SetupTab(QWidget):
             return
         py = str(env_manager.venv_python())
         script = env_manager.build_model_prefetch_script()
-        self._run_commands([[py, "-c", script]])
+        self._run_commands([[py, "-u", "-c", script]])

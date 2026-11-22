@@ -1,17 +1,32 @@
 # env_manager.py -- Bootstrap & manage app-local .venv, GPU/CUDA, VRAM checks, ffmpeg, and model caches
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import urllib.request
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
 CUDA_WHEEL_OPTIONS: List[Tuple[str, str]] = [
-    ("cu124", "CUDA 12.4 (Recommended)"),
-    ("cu121", "CUDA 12.1"),
-    ("cu118", "CUDA 11.8"),
+    ("cu128", "CUDA 12.8 (Recommended)"),
+    ("cu126", "CUDA 12.6"),
+    ("cu129", "CUDA 12.9"),
+    ("cu130", "CUDA 13.0"),
+    ("cu124", "CUDA 12.4 (Legacy)"),
 ]
+
+PANNS_LABELS_URLS: List[str] = [
+    "https://storage.googleapis.com/us_audioset/youtube_corpus/v1/csv/class_labels_indices.csv",
+    "http://storage.googleapis.com/us_audioset/youtube_corpus/v1/csv/class_labels_indices.csv",
+]
+PANNS_SED_CKPT_NAME = "Cnn14_DecisionLevelMax.pth"
+PANNS_SED_CKPT_URLS: List[str] = [
+    "https://zenodo.org/records/3987831/files/Cnn14_DecisionLevelMax_mAP%3D0.385.pth?download=1",
+    "https://zenodo.org/record/3987831/files/Cnn14_DecisionLevelMax_mAP%3D0.385.pth?download=1",
+]
+PANNS_SED_MIN_BYTES = 300_000_000
 
 DEPENDENCY_GROUPS: Dict[str, dict] = {
     "pytorch": {
@@ -103,6 +118,32 @@ def find_base_python() -> Optional[str]:
     return None
 
 
+def _detect_driver_cuda_version() -> Optional[Tuple[int, int]]:
+    """Parse max supported CUDA version (major, minor) from `nvidia-smi` output."""
+    try:
+        res = subprocess.run(["nvidia-smi"], capture_output=True, text=True, timeout=5)
+        if res.returncode == 0 and res.stdout:
+            m = re.search(r"CUDA Version:\s*(\d+)\.(\d+)", res.stdout)
+            if m:
+                return int(m.group(1)), int(m.group(2))
+    except Exception:
+        pass
+    return None
+
+
+def pick_recommended_cuda(driver_cuda: Optional[Tuple[int, int]]) -> str:
+    """Pick the best supported PyTorch CUDA wheel tag for the detected NVIDIA driver."""
+    if driver_cuda is None:
+        return "cu128"
+    if driver_cuda >= (12, 8):
+        return "cu128"
+    if driver_cuda >= (12, 6):
+        return "cu126"
+    if driver_cuda >= (12, 4):
+        return "cu124"
+    return "cu124"
+
+
 def detect_gpu() -> dict:
     """Dynamically query nvidia-smi for available GPU name(s), VRAM, and recommended PyTorch wheel tag."""
     try:
@@ -128,12 +169,14 @@ def detect_gpu() -> dict:
                 gpus.append({"name": name, "vram_mb": vram_mb})
             if gpus:
                 best = max(gpus, key=lambda g: g["vram_mb"])
+                drv_cuda = _detect_driver_cuda_version()
                 return {
                     "has_nvidia": True,
                     "name": best["name"],
                     "vram_mb": best["vram_mb"],
                     "gpus": gpus,
-                    "recommended_cuda": "cu124",
+                    "driver_cuda": f"{drv_cuda[0]}.{drv_cuda[1]}" if drv_cuda else "",
+                    "recommended_cuda": pick_recommended_cuda(drv_cuda),
                 }
     except Exception:
         pass
@@ -142,8 +185,80 @@ def detect_gpu() -> dict:
         "name": "None detected (CPU)",
         "vram_mb": 0,
         "gpus": [],
+        "driver_cuda": "",
         "recommended_cuda": "cpu",
     }
+
+
+def _download_file_urllib(
+    urls: List[str],
+    dst: Path,
+    min_bytes: int,
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> Path:
+    """Cross-platform HTTPS/HTTP downloader using Python stdlib (zero external wget dependency)."""
+    if dst.is_file() and dst.stat().st_size >= min_bytes:
+        if log_cb:
+            log_cb(f"  Already cached: {dst.name} ({dst.stat().st_size / (1024 * 1024):.1f} MB)")
+        return dst
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    part = dst.with_name(dst.name + ".part")
+    last_exc: Optional[Exception] = None
+
+    for url in urls:
+        try:
+            if log_cb:
+                log_cb(f"  Downloading {dst.name} from {url} ...")
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            downloaded = 0
+            last_log_mb = 0
+            with urllib.request.urlopen(req, timeout=60) as resp, open(part, "wb") as out:
+                total_hdr = resp.headers.get("Content-Length")
+                total_bytes = int(total_hdr) if total_hdr and total_hdr.isdigit() else 0
+                while True:
+                    chunk = resp.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    downloaded += len(chunk)
+                    cur_mb = downloaded // (1024 * 1024)
+                    if log_cb and cur_mb - last_log_mb >= 25:
+                        last_log_mb = cur_mb
+                        if total_bytes > 0:
+                            pct = min(100.0, downloaded * 100.0 / total_bytes)
+                            log_cb(
+                                f"    {dst.name}: {cur_mb} / {total_bytes // (1024 * 1024)} MB ({pct:.0f}%)"
+                            )
+                        else:
+                            log_cb(f"    {dst.name}: {cur_mb} MB downloaded")
+            size = part.stat().st_size if part.is_file() else 0
+            if size < min_bytes:
+                raise RuntimeError(
+                    f"Downloaded file {dst.name} is too small ({size} bytes < {min_bytes} bytes)"
+                )
+            part.replace(dst)
+            if log_cb:
+                log_cb(f"  Saved {dst.name} ({size / (1024 * 1024):.1f} MB)")
+            return dst
+        except Exception as exc:
+            last_exc = exc
+            if part.exists():
+                try:
+                    part.unlink()
+                except OSError:
+                    pass
+    raise RuntimeError(f"Failed to download {dst.name}: {last_exc}") from last_exc
+
+
+def ensure_panns_assets(
+    panns_dir: Optional[Path] = None,
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> Path:
+    """Ensure PANNs AudioSet CSV and Cnn14 SED checkpoint exist in ~/panns_data without wget."""
+    base = Path(panns_dir) if panns_dir else (Path.home() / "panns_data")
+    _download_file_urllib(PANNS_LABELS_URLS, base / "class_labels_indices.csv", min_bytes=10_000, log_cb=log_cb)
+    return _download_file_urllib(PANNS_SED_CKPT_URLS, base / PANNS_SED_CKPT_NAME, min_bytes=PANNS_SED_MIN_BYTES, log_cb=log_cb)
 
 
 def assess_vram(
@@ -308,20 +423,47 @@ def ensure_ffmpeg_shim(
 def build_install_command(
     group_key: str,
     venv_dir: Optional[Path] = None,
-    cuda_tag: str = "cu124",
+    cuda_tag: str = "cu128",
 ) -> List[str]:
     """Build the pip install command for a dependency group inside .venv."""
     if group_key not in DEPENDENCY_GROUPS:
         raise KeyError(f"Unknown dependency group: {group_key}")
     py = venv_python(venv_dir)
-    cmd = [str(py), "-m", "pip", "install", "--upgrade"]
-    if group_key == "pytorch" and cuda_tag:
-        if cuda_tag == "cpu":
-            cmd.extend(["--index-url", "https://download.pytorch.org/whl/cpu"])
-        else:
-            cmd.extend(["--index-url", f"https://download.pytorch.org/whl/{cuda_tag}"])
-    cmd.extend(DEPENDENCY_GROUPS[group_key]["packages"])
-    return cmd
+    if group_key == "pytorch":
+        tag = cuda_tag or "cu128"
+        idx = (
+            "https://download.pytorch.org/whl/cpu"
+            if tag == "cpu"
+            else f"https://download.pytorch.org/whl/{tag}"
+        )
+        return [
+            str(py),
+            "-m",
+            "pip",
+            "install",
+            "--no-cache-dir",
+            "--index-url",
+            idx,
+            *DEPENDENCY_GROUPS[group_key]["packages"],
+        ]
+    # Non-PyTorch groups omit --upgrade so pip keeps the already-installed CUDA torch wheel intact
+    return [str(py), "-m", "pip", "install", *DEPENDENCY_GROUPS[group_key]["packages"]]
+
+
+def build_install_commands(
+    group_key: str,
+    venv_dir: Optional[Path] = None,
+    cuda_tag: str = "cu128",
+    force_reinstall: bool = False,
+) -> List[List[str]]:
+    """Return ordered pip command(s) for a group; uninstalls mismatched torch/torchaudio first when switching."""
+    py = venv_python(venv_dir)
+    if group_key == "pytorch" and force_reinstall:
+        return [
+            [str(py), "-m", "pip", "uninstall", "-y", "torch", "torchaudio"],
+            build_install_command("pytorch", venv_dir=venv_dir, cuda_tag=cuda_tag),
+        ]
+    return [build_install_command(group_key, venv_dir=venv_dir, cuda_tag=cuda_tag)]
 
 
 def create_venv(
@@ -376,8 +518,13 @@ def check_model_caches() -> Dict[str, bool]:
         folder = hf_hub / ("models--" + repo_id.replace("/", "--"))
         return folder.is_dir() and any(folder.rglob("*"))
 
+    panns_ok = (
+        (panns_dir / "class_labels_indices.csv").is_file()
+        and any(p.stat().st_size >= PANNS_SED_MIN_BYTES for p in panns_dir.glob("*.pth"))
+    )
+
     return {
-        "panns": panns_dir.is_dir() and any(panns_dir.glob("*.pth")),
+        "panns": panns_ok,
         "silero_vad": torch_hub.is_dir() and any(torch_hub.glob("*silero*")),
         "cohere_int4": _has_hf("NAMAA-Space/cohere-transcribe-arabic-07-2026-int4"),
         "audar_flash": _has_hf("audarai/Audar-ASR-V1-Flash"),
@@ -462,7 +609,8 @@ def check_environment(
                             "name": str(parsed["gpu_name"]),
                             "vram_mb": int(parsed.get("gpu_vram") or 0),
                             "gpus": [{"name": str(parsed["gpu_name"]), "vram_mb": int(parsed.get("gpu_vram") or 0)}],
-                            "recommended_cuda": "cu124",
+                            "driver_cuda": "",
+                            "recommended_cuda": "cu128",
                         }
                     for gk, miss in parsed.get("missing", {}).items():
                         if gk in groups_status:
@@ -490,21 +638,23 @@ def check_environment(
 def build_model_prefetch_script() -> str:
     """Return Python snippet executed in .venv to pre-download all pipeline checkpoints."""
     return (
-        "print('1/5 Checking PANNs SoundEventDetection checkpoint...')\n"
+        "import env_manager\n"
+        "print('1/5 Downloading PANNs AudioSet CSV & SoundEventDetection checkpoint (~327 MB)...', flush=True)\n"
+        "panns_ckpt = env_manager.ensure_panns_assets(log_cb=lambda m: print(m, flush=True))\n"
         "from panns_inference import SoundEventDetection\n"
-        "SoundEventDetection(checkpoint_path=None, device='cpu')\n"
-        "print('2/5 Checking Silero VAD...')\n"
+        "SoundEventDetection(checkpoint_path=str(panns_ckpt), device='cpu')\n"
+        "print('2/5 Downloading Silero VAD...', flush=True)\n"
         "from silero_vad import load_silero_vad\n"
         "load_silero_vad()\n"
-        "print('3/5 Checking torchaudio SQUIM_OBJECTIVE...')\n"
+        "print('3/5 Downloading torchaudio SQUIM_OBJECTIVE...', flush=True)\n"
         "from torchaudio.pipelines import SQUIM_OBJECTIVE\n"
         "SQUIM_OBJECTIVE.get_model()\n"
-        "print('4/5 Downloading ASR checkpoints (Cohere INT4 + Audar Flash)...')\n"
+        "print('4/5 Downloading ASR checkpoints (Cohere INT4 + Audar Flash)...', flush=True)\n"
         "from huggingface_hub import snapshot_download\n"
         "snapshot_download('NAMAA-Space/cohere-transcribe-arabic-07-2026-int4')\n"
         "snapshot_download('audarai/Audar-ASR-V1-Flash')\n"
-        "print('5/5 Downloading NADI-26 ADI-20 dialect tagger...')\n"
+        "print('5/5 Downloading NADI-26 ADI-20 dialect tagger...', flush=True)\n"
         "from dialect import Adi20DialectTagger\n"
         "Adi20DialectTagger(device='cpu').unload()\n"
-        "print('ALL MODELS CACHED SUCCESSFULLY')\n"
+        "print('ALL MODELS CACHED SUCCESSFULLY', flush=True)\n"
     )
