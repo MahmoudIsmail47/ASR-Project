@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
@@ -287,12 +288,14 @@ class ReviewTab(QWidget):
         col_a = QVBoxLayout()
         col_a.addWidget(QLabel("ASR-A (Cohere INT4):"))
         self.view_a = QTextBrowser()
-        self.view_a.setMaximumHeight(95)
+        self.view_a.setMinimumHeight(72)
+        self.view_a.setMaximumHeight(110)
         col_a.addWidget(self.view_a)
         col_b = QVBoxLayout()
         col_b.addWidget(QLabel("ASR-B (Audar Flash):"))
         self.view_b = QTextBrowser()
-        self.view_b.setMaximumHeight(95)
+        self.view_b.setMinimumHeight(72)
+        self.view_b.setMaximumHeight(110)
         col_b.addWidget(self.view_b)
         diff_row.addLayout(col_a)
         diff_row.addLayout(col_b)
@@ -315,7 +318,8 @@ class ReviewTab(QWidget):
         asr_lay.addWidget(QLabel("Final Transcript (editable RTL Arabic):"))
         self.txt_final = QTextEdit()
         self.txt_final.setLayoutDirection(Qt.RightToLeft)
-        self.txt_final.setMaximumHeight(90)
+        self.txt_final.setMinimumHeight(68)
+        self.txt_final.setMaximumHeight(105)
         asr_lay.addWidget(self.txt_final)
 
         save_row = QHBoxLayout()
@@ -341,7 +345,11 @@ class ReviewTab(QWidget):
             bot.addWidget(b)
         rlay.addLayout(bot)
 
-        split.addWidget(right)
+        right_scroll = QScrollArea()
+        right_scroll.setWidgetResizable(True)
+        right_scroll.setFrameShape(QFrame.NoFrame)
+        right_scroll.setWidget(right)
+        split.addWidget(right_scroll)
         split.setStretchFactor(0, 4)
         split.setStretchFactor(1, 5)
         root.addWidget(split, 1)

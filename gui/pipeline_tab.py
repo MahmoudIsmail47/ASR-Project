@@ -17,6 +17,8 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
+    QSizePolicy,
     QSpinBox,
     QVBoxLayout,
     QWidget,
@@ -43,11 +45,23 @@ class PipelineTab(QWidget):
         self.refresh_videos()
 
     def _build_ui(self) -> None:
-        root = QVBoxLayout(self)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        body = QWidget()
+        scroll.setWidget(body)
+        outer.addWidget(scroll)
+
+        root = QVBoxLayout(body)
+        root.setContentsMargins(4, 4, 4, 4)
         root.setSpacing(10)
 
         # Video selection / URL Download
         src_box = QGroupBox("Video Input (Step 1 Download or Existing Folder)")
+        src_box.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
         src_lay = QGridLayout(src_box)
 
         src_lay.addWidget(QLabel("Video URL:"), 0, 0)
@@ -74,6 +88,7 @@ class PipelineTab(QWidget):
 
         # Pipeline Options + Compute Device + VRAM Check
         opt_box = QGroupBox("Pipeline Parameters (Steps 5 && 6)")
+        opt_box.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
         opt_lay = QGridLayout(opt_box)
 
         opt_lay.addWidget(QLabel("SNR Threshold (dB):"), 0, 0)
@@ -134,6 +149,8 @@ class PipelineTab(QWidget):
         # Live VRAM Check Banner
         self.vram_frame = QFrame()
         set_prop(self.vram_frame, "alert", "info")
+        self.vram_frame.setMinimumHeight(38)
+        self.vram_frame.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
         vf_lay = QVBoxLayout(self.vram_frame)
         vf_lay.setContentsMargins(10, 6, 10, 6)
         self.lbl_vram_check = QLabel("Evaluating VRAM and compute device...")
@@ -149,19 +166,31 @@ class PipelineTab(QWidget):
 
         root.addWidget(opt_box)
 
-        # Execution controls
+        # Execution controls (2 crisp rows so buttons never clip horizontally on 1280px displays)
         run_box = QGroupBox("Run Pipeline")
-        run_lay = QHBoxLayout(run_box)
+        run_box.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
+        run_lay = QVBoxLayout(run_box)
+        run_lay.setSpacing(6)
+
+        row_primary = QHBoxLayout()
+        row_primary.setSpacing(8)
         self.btn_run_all = QPushButton("Run Full Pipeline (Steps 1 -> 6)")
         set_prop(self.btn_run_all, "variant", "primary")
+        self.btn_cancel = QPushButton("Cancel")
+        set_prop(self.btn_cancel, "variant", "danger")
+        self.btn_cancel.setEnabled(False)
+        row_primary.addWidget(self.btn_run_all)
+        row_primary.addStretch(1)
+        row_primary.addWidget(self.btn_cancel)
+        run_lay.addLayout(row_primary)
+
+        row_steps = QHBoxLayout()
+        row_steps.setSpacing(8)
         self.btn_run_2 = QPushButton("Step 2: Audio")
         self.btn_run_3 = QPushButton("Step 3: Regions")
         self.btn_run_4 = QPushButton("Step 4: Segment")
         self.btn_run_5 = QPushButton("Step 5: SNR")
         self.btn_run_6 = QPushButton("Step 6: Dual ASR")
-        self.btn_cancel = QPushButton("Cancel")
-        set_prop(self.btn_cancel, "variant", "danger")
-        self.btn_cancel.setEnabled(False)
 
         self.btn_run_all.clicked.connect(self._run_all_from_input)
         self.btn_run_2.clicked.connect(lambda: self._run_steps([2]))
@@ -172,10 +201,11 @@ class PipelineTab(QWidget):
         self.btn_cancel.clicked.connect(self._cancel)
 
         for b in (
-            self.btn_run_all, self.btn_run_2, self.btn_run_3,
-            self.btn_run_4, self.btn_run_5, self.btn_run_6, self.btn_cancel,
+            self.btn_run_2, self.btn_run_3,
+            self.btn_run_4, self.btn_run_5, self.btn_run_6,
         ):
-            run_lay.addWidget(b)
+            row_steps.addWidget(b)
+        run_lay.addLayout(row_steps)
         root.addWidget(run_box)
 
         # Log console
@@ -185,6 +215,7 @@ class PipelineTab(QWidget):
         set_prop(self.log_view, "console", "true")
         self.log_view.setReadOnly(True)
         self.log_view.setMaximumBlockCount(4000)
+        self.log_view.setMinimumHeight(140)
         log_lay.addWidget(self.log_view)
         root.addWidget(log_box, 1)
 

@@ -69,8 +69,8 @@ QGroupBox {
     background-color: #162033;
     border: 1px solid #283548;
     border-radius: 8px;
-    margin-top: 12px;
-    padding: 16px 12px 12px 12px;
+    margin-top: 10px;
+    padding: 14px 10px 10px 10px;
     font-weight: 600;
 }
 
@@ -149,8 +149,16 @@ QPushButton {
     border: 1px solid #334155;
     border-radius: 6px;
     padding: 6px 12px;
+    min-height: 18px;
     color: #E2E8F0;
     font-weight: 500;
+}
+
+QPushButton[tablebtn="true"] {
+    padding: 3px 10px;
+    min-height: 20px;
+    min-width: 76px;
+    font-size: 12px;
 }
 
 QPushButton:hover {
@@ -230,6 +238,7 @@ QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QTextEdit, QTextBrowser, QPlainT
     border: 1px solid #334155;
     border-radius: 6px;
     padding: 5px 8px;
+    min-height: 20px;
     color: #F1F5F9;
     selection-background-color: #2563EB;
     selection-color: #FFFFFF;
@@ -299,6 +308,15 @@ QSplitter::handle {
     background-color: #283548;
 }
 
+QScrollArea {
+    border: none;
+    background: transparent;
+}
+
+QScrollArea > QWidget > QWidget {
+    background: transparent;
+}
+
 QScrollBar:vertical {
     background: #0B1120;
     width: 10px;
@@ -317,6 +335,26 @@ QScrollBar::handle:vertical:hover {
 
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
     height: 0px;
+}
+
+QScrollBar:horizontal {
+    background: #0B1120;
+    height: 10px;
+    border-radius: 5px;
+}
+
+QScrollBar::handle:horizontal {
+    background: #334155;
+    min-width: 24px;
+    border-radius: 5px;
+}
+
+QScrollBar::handle:horizontal:hover {
+    background: #475569;
+}
+
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {
+    width: 0px;
 }
 """
 

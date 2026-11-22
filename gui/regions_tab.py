@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
@@ -54,11 +55,14 @@ class RegionsTab(QWidget):
         root = QVBoxLayout(self)
         root.setSpacing(8)
 
-        # Top navigation / playback bar inside a card
+        # Top navigation / playback bar inside a card (2 compact rows so buttons never clip)
         nav_card = QFrame()
         set_prop(nav_card, "card", "true")
-        nav = QHBoxLayout(nav_card)
-        nav.setContentsMargins(10, 8, 10, 8)
+        nav_col = QVBoxLayout(nav_card)
+        nav_col.setContentsMargins(10, 8, 10, 8)
+        nav_col.setSpacing(4)
+
+        nav = QHBoxLayout()
         nav.addWidget(QLabel("Window Start (s):"))
         self.spn_t0 = QDoubleSpinBox()
         self.spn_t0.setRange(0.0, 86400.0)
@@ -97,9 +101,11 @@ class RegionsTab(QWidget):
         ):
             nav.addWidget(b)
         nav.addStretch(1)
-        tip = QLabel("Tip: Drag white border handles to move boundaries")
+        nav_col.addLayout(nav)
+
+        tip = QLabel("Tip: Drag any white border handle on the spectrogram below to adjust region boundaries by hand.")
         set_prop(tip, "muted", "true")
-        nav.addWidget(tip)
+        nav_col.addWidget(tip)
         root.addWidget(nav_card)
 
         # Vertical splitter: interactive spectrogram canvas + table/controls
@@ -109,6 +115,7 @@ class RegionsTab(QWidget):
         sc_lay = QVBoxLayout(spec_card)
         sc_lay.setContentsMargins(8, 8, 8, 8)
         self.canvas = SpectrogramCanvas()
+        self.canvas.setMinimumHeight(240)
         self.canvas.border_moved.connect(self._on_border_dragged)
         self.canvas.region_selected.connect(self._select_region_by_id)
         self.canvas.time_clicked.connect(lambda t: self.spn_split.setValue(t))
@@ -190,7 +197,11 @@ class RegionsTab(QWidget):
         ed_lay.addWidget(self.btn_resegment)
         ed_lay.addStretch(1)
 
-        blay.addWidget(ed_box, 2)
+        ed_scroll = QScrollArea()
+        ed_scroll.setWidgetResizable(True)
+        ed_scroll.setFrameShape(QFrame.NoFrame)
+        ed_scroll.setWidget(ed_box)
+        blay.addWidget(ed_scroll, 2)
         split.addWidget(bottom)
         split.setStretchFactor(0, 3)
         split.setStretchFactor(1, 2)

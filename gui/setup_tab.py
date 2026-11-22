@@ -14,6 +14,8 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QRadioButton,
+    QScrollArea,
+    QSizePolicy,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -41,11 +43,23 @@ class SetupTab(QWidget):
         self.refresh_status()
 
     def _build_ui(self) -> None:
-        root = QVBoxLayout(self)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        body = QWidget()
+        scroll.setWidget(body)
+        outer.addWidget(scroll)
+
+        root = QVBoxLayout(body)
+        root.setContentsMargins(4, 4, 4, 4)
         root.setSpacing(10)
 
         # Card 1: System & Runtime Environment + CPU/GPU + CUDA + VRAM Check
         sys_box = QGroupBox("System && Runtime Environment")
+        sys_box.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
         sys_lay = QVBoxLayout(sys_box)
         sys_lay.setSpacing(8)
 
@@ -55,6 +69,8 @@ class SetupTab(QWidget):
         # Card 1a: .venv
         venv_card = QFrame()
         set_prop(venv_card, "subcard", "true")
+        venv_card.setMinimumHeight(60)
+        venv_card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
         vc_lay = QVBoxLayout(venv_card)
         vc_lay.setContentsMargins(10, 8, 10, 8)
         v_top = QHBoxLayout()
@@ -73,6 +89,8 @@ class SetupTab(QWidget):
         # Card 1b: Dynamic GPU / CUDA status
         gpu_card = QFrame()
         set_prop(gpu_card, "subcard", "true")
+        gpu_card.setMinimumHeight(60)
+        gpu_card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
         gc_lay = QVBoxLayout(gpu_card)
         gc_lay.setContentsMargins(10, 8, 10, 8)
         g_top = QHBoxLayout()
@@ -91,6 +109,8 @@ class SetupTab(QWidget):
         # Card 1c: FFmpeg
         ff_card = QFrame()
         set_prop(ff_card, "subcard", "true")
+        ff_card.setMinimumHeight(60)
+        ff_card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
         fc_lay = QVBoxLayout(ff_card)
         fc_lay.setContentsMargins(10, 8, 10, 8)
         f_top = QHBoxLayout()
@@ -111,8 +131,10 @@ class SetupTab(QWidget):
         # Compute Device Selector + CUDA PyTorch Downloader
         mode_card = QFrame()
         set_prop(mode_card, "subcard", "true")
+        mode_card.setMinimumHeight(46)
+        mode_card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
         mode_lay = QHBoxLayout(mode_card)
-        mode_lay.setContentsMargins(10, 8, 10, 8)
+        mode_lay.setContentsMargins(10, 7, 10, 7)
         mode_lay.addWidget(QLabel("<b>Compute Mode:</b>"))
 
         self.rb_gpu = QRadioButton("GPU (CUDA)")
@@ -128,9 +150,11 @@ class SetupTab(QWidget):
         self.lbl_cuda_wheel = QLabel("CUDA Wheel:")
         set_prop(self.lbl_cuda_wheel, "muted", "true")
         self.cmb_cuda = QComboBox()
+        self.cmb_cuda.setMinimumWidth(190)
         for tag, label in env_manager.CUDA_WHEEL_OPTIONS:
             self.cmb_cuda.addItem(label, tag)
         self.btn_install_torch = QPushButton("Download / Switch PyTorch")
+        self.btn_install_torch.setMinimumWidth(175)
         set_prop(self.btn_install_torch, "variant", "primary")
         self.btn_install_torch.clicked.connect(lambda: self._install_group("pytorch"))
         mode_lay.addWidget(self.lbl_cuda_wheel)
@@ -142,6 +166,8 @@ class SetupTab(QWidget):
         # VRAM Check Banner
         self.vram_frame = QFrame()
         set_prop(self.vram_frame, "alert", "info")
+        self.vram_frame.setMinimumHeight(38)
+        self.vram_frame.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
         vf_lay = QVBoxLayout(self.vram_frame)
         vf_lay.setContentsMargins(10, 7, 10, 7)
         self.lbl_vram_banner = QLabel("Checking GPU VRAM requirements...")
@@ -151,6 +177,7 @@ class SetupTab(QWidget):
 
         # Main action buttons
         btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
         self.btn_refresh = QPushButton("Refresh Status")
         self.btn_create_venv = QPushButton("1. Create / Repair .venv")
         self.btn_install_all = QPushButton("2. Install All Missing Dependencies")
@@ -173,6 +200,7 @@ class SetupTab(QWidget):
 
         # Card 2: Dependency groups table
         dep_box = QGroupBox("Python Dependency Groups (installed into .venv)")
+        dep_box.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
         dep_lay = QVBoxLayout(dep_box)
         self.dep_table = QTableWidget(0, 4)
         self.dep_table.setHorizontalHeaderLabels(["Group", "Status", "Missing Modules", "Action"])
@@ -182,15 +210,17 @@ class SetupTab(QWidget):
         self.dep_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeToContents)
         self.dep_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeToContents)
         self.dep_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
-        self.dep_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeToContents)
+        self.dep_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.Fixed)
+        self.dep_table.setColumnWidth(3, 118)
         self.dep_table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.dep_table.setSelectionMode(QTableWidget.NoSelection)
-        self.dep_table.setMinimumHeight(205)
+        self.dep_table.setMinimumHeight(230)
         dep_lay.addWidget(self.dep_table)
         root.addWidget(dep_box)
 
         # Card 3: Model caches (all default models are open / non-gated)
         mod_box = QGroupBox("Model Checkpoints (All Open / Non-Gated)")
+        mod_box.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
         mod_lay = QVBoxLayout(mod_box)
         chips_row = QHBoxLayout()
         chips_row.setSpacing(6)
@@ -214,7 +244,7 @@ class SetupTab(QWidget):
         set_prop(self.log_view, "console", "true")
         self.log_view.setReadOnly(True)
         self.log_view.setMaximumBlockCount(4000)
-        self.log_view.setMinimumHeight(115)
+        self.log_view.setMinimumHeight(130)
         log_lay.addWidget(self.log_view)
         root.addWidget(log_box, 1)
 
@@ -312,8 +342,11 @@ class SetupTab(QWidget):
 
         groups = info["groups"]
         self.dep_table.setRowCount(len(groups))
+        table_h = 38 * max(1, len(groups)) + 38
+        self.dep_table.setMinimumHeight(table_h)
+        self.dep_table.setMaximumHeight(table_h + 6)
         for row_idx, (gk, ginfo) in enumerate(groups.items()):
-            self.dep_table.setRowHeight(row_idx, 34)
+            self.dep_table.setRowHeight(row_idx, 38)
             self.dep_table.setItem(row_idx, 0, QTableWidgetItem(ginfo["title"]))
             status_item = QTableWidgetItem("READY" if ginfo["ready"] else "MISSING")
             status_item.setForeground(QColor("#4ADE80" if ginfo["ready"] else "#F87171"))
@@ -324,11 +357,17 @@ class SetupTab(QWidget):
             miss_txt = "-" if not ginfo["missing"] else ", ".join(ginfo["missing"])
             self.dep_table.setItem(row_idx, 2, QTableWidgetItem(miss_txt))
 
+            cell_wrap = QWidget()
+            cell_wrap.setStyleSheet("background: transparent;")
+            c_lay = QHBoxLayout(cell_wrap)
+            c_lay.setContentsMargins(6, 4, 6, 4)
             btn = QPushButton("Reinstall" if ginfo["ready"] else "Install")
+            set_prop(btn, "tablebtn", "true")
             if not ginfo["ready"]:
                 set_prop(btn, "variant", "primary")
             btn.clicked.connect(lambda _=False, key=gk: self._install_group(key))
-            self.dep_table.setCellWidget(row_idx, 3, btn)
+            c_lay.addWidget(btn)
+            self.dep_table.setCellWidget(row_idx, 3, cell_wrap)
 
         for key, chip in self._model_chips.items():
             ok = bool(info["models"].get(key, False))

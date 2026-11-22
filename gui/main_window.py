@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPushButton,
+    QSizePolicy,
     QTabWidget,
     QVBoxLayout,
     QWidget,
@@ -34,7 +35,7 @@ class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle("Arabic Speech Corpus Studio (Steps 1-8)")
-        self.resize(1340, 860)
+        self.resize(1260, 760)
 
         self.project: Optional[CorpusProject] = None
         self._timer_paused = False
@@ -64,6 +65,7 @@ class MainWindow(QMainWindow):
         # Persistent top toolbar inside styled card
         top_card = QFrame()
         set_prop(top_card, "card", "true")
+        top_card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         bar = QHBoxLayout(top_card)
         bar.setContentsMargins(10, 8, 10, 8)
         bar.setSpacing(8)
