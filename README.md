@@ -36,6 +36,11 @@ python segment.py data/VIDEO_ID/audio.wav
 # Optional verification & cut-point audio export (start and end cuts):
 python check_segments.py data/VIDEO_ID/audio.wav --export 20
 python plot_segments.py data/VIDEO_ID/audio.wav 120 60
+
+# Step 5: Compute segment SNR (VAD-Energy + WADA-SNR + torchaudio SQUIM)
+python snr.py data/VIDEO_ID/audio.wav --threshold 20.0
+# Export 20 borderline / method-disagreement segments for threshold tuning:
+python snr.py data/VIDEO_ID/audio.wav --threshold 20.0 --export-border 20
 ```
 
 ## Outputs & Steps 5–8 Handoff Contract
@@ -49,6 +54,8 @@ Each processed video writes to `data/<VIDEO_ID>/`:
 - `audio_segments.csv` — 5–15 s `speech` and `mixed` segments with deterministic `seg_id` (`<VIDEO_ID>_<start_ms>_<end_ms>`), `region_id`, `region_confidence`, `start_edge`, `end_edge`, `needs_check`, and `file`.
 - `audio_segments/<seg_id>.wav` — Extracted 16 kHz mono `PCM_16` segment WAVs.
 - `audio_segments_skipped.csv` — Spans dropped because they were `< 1 s`, had no VAD speech, or fell `< 5 s`.
+- `audio_snr.csv` — Step 5 segment SNR results (`snr_energy_db`, `snr_energy_source`, `snr_wada_db`, `snr_squim_db`, `squim_stoi`, `squim_pesq`, `snr_combined_db`, `snr_label`, `snr_disagree`, `snr_source`).
+- `audio_snr_hist.png` — Step 5 `speech` vs. `mixed` SNR distribution histograms across all 3 methods + combined SNR.
 - Helper APIs in `segment.py` for Steps 5–8:
   - `resegment_region(wav, region_id)` updates one edited region without renumbering untouched segments.
-  - `build_corpus_skeleton(wav, include_silence=False)` merges `speech`/`mixed` segments with `music` regions into a unified DataFrame ready for SNR (Step 5), ASR (Step 6), and human annotation (Step 8).
+  - `build_corpus_skeleton(wav, include_silence=False)` merges `speech`/`mixed` segments (automatically joining `audio_snr.csv` if present) with `music` regions into a unified DataFrame ready for ASR (Step 6) and human annotation (Step 8).

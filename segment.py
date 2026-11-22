@@ -535,15 +535,23 @@ def resegment_region(wav, region_id: int, write_wav: bool = True, p: dict = P) -
 
 
 def build_corpus_skeleton(wav, include_silence: bool = False) -> pd.DataFrame:
-    """Merge speech/mixed segments with music (and optional silence) regions for Steps 5-8."""
+    """Merge speech/mixed segments (plus Step 5 SNR if present) with music regions for Steps 5-8."""
     wav = Path(wav)
     stem = wav.with_suffix("")
     vid = wav.parent.name
     regs = pd.read_csv(f"{stem}_regions.csv")
     segs = pd.read_csv(f"{stem}_segments.csv")
 
+    snr_path = Path(f"{stem}_snr.csv")
+    snr_map = {}
+    if snr_path.is_file():
+        snr_df = pd.read_csv(snr_path)
+        if not snr_df.empty:
+            snr_map = {row["seg_id"]: row for row in snr_df.to_dict("records")}
+
     records = []
     for r in segs.itertuples():
+        srow = snr_map.get(r.seg_id, {})
         records.append(
             dict(
                 video_id=getattr(r, "video_id", vid),
@@ -559,9 +567,16 @@ def build_corpus_skeleton(wav, include_silence: bool = False) -> pd.DataFrame:
                 end_edge=r.end_edge,
                 needs_check=bool(r.needs_check),
                 file=r.file,
-                snr_energy_db=np.nan,
-                snr_wada_db=np.nan,
-                snr_label="",
+                snr_energy_db=srow.get("snr_energy_db", getattr(r, "snr_energy_db", np.nan)),
+                snr_energy_source=srow.get("snr_energy_source", getattr(r, "snr_energy_source", "")),
+                snr_wada_db=srow.get("snr_wada_db", getattr(r, "snr_wada_db", np.nan)),
+                snr_squim_db=srow.get("snr_squim_db", getattr(r, "snr_squim_db", np.nan)),
+                squim_stoi=srow.get("squim_stoi", getattr(r, "squim_stoi", np.nan)),
+                squim_pesq=srow.get("squim_pesq", getattr(r, "squim_pesq", np.nan)),
+                snr_combined_db=srow.get("snr_combined_db", getattr(r, "snr_combined_db", np.nan)),
+                snr_label=srow.get("snr_label", getattr(r, "snr_label", "")),
+                snr_disagree=bool(srow.get("snr_disagree", getattr(r, "snr_disagree", False))),
+                snr_source=srow.get("snr_source", getattr(r, "snr_source", "")),
                 asr_a="",
                 asr_b="",
                 final_transcript="",
@@ -590,8 +605,15 @@ def build_corpus_skeleton(wav, include_silence: bool = False) -> pd.DataFrame:
                 needs_check=False,
                 file="",
                 snr_energy_db=np.nan,
+                snr_energy_source="",
                 snr_wada_db=np.nan,
+                snr_squim_db=np.nan,
+                squim_stoi=np.nan,
+                squim_pesq=np.nan,
+                snr_combined_db=np.nan,
                 snr_label="",
+                snr_disagree=False,
+                snr_source="",
                 asr_a="",
                 asr_b="",
                 final_transcript="",
@@ -604,7 +626,9 @@ def build_corpus_skeleton(wav, include_silence: bool = False) -> pd.DataFrame:
     cols = [
         "video_id", "item_id", "start", "end", "duration", "label",
         "region_id", "region_confidence", "source", "start_edge", "end_edge",
-        "needs_check", "file", "snr_energy_db", "snr_wada_db", "snr_label",
+        "needs_check", "file", "snr_energy_db", "snr_energy_source",
+        "snr_wada_db", "snr_squim_db", "squim_stoi", "squim_pesq",
+        "snr_combined_db", "snr_label", "snr_disagree", "snr_source",
         "asr_a", "asr_b", "final_transcript", "status", "edited_by", "edit_notes",
     ]
     df = pd.DataFrame(records, columns=cols)
