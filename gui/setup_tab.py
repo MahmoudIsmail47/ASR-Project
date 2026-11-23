@@ -39,6 +39,7 @@ class SetupTab(QWidget):
         self._worker: Optional[SubprocessWorker] = None
         self._env_info: dict = {}
         self._mode_initialized = False
+        self._last_torch_err = ""
         self._model_chips: Dict[str, QLabel] = {}
         self._build_ui()
         self.refresh_status()
@@ -164,7 +165,8 @@ class SetupTab(QWidget):
         )
         for tag, label in env_manager.get_cuda_wheel_options():
             self.cmb_cuda.addItem(label, tag)
-        self.btn_install_torch = QPushButton("Download / Switch PyTorch")
+        self.cmb_cuda.currentTextChanged.connect(self._update_torch_button)
+        self.btn_install_torch = QPushButton("Download PyTorch (CUDA)")
         self.btn_install_torch.setMinimumWidth(175)
         set_prop(self.btn_install_torch, "variant", "primary")
         self.btn_install_torch.clicked.connect(lambda: self._install_group("pytorch"))
@@ -296,15 +298,42 @@ class SetupTab(QWidget):
             return str(self.cmb_cuda.currentData() or "cu132")
         return "cpu"
 
+    def _update_torch_button(self) -> None:
+        is_gpu = self.rb_gpu.isChecked()
+        tag = self.selected_cuda_tag()
+        info = self._env_info or {}
+        if is_gpu and env_manager.is_pytorch_matching(info, tag):
+            self.btn_install_torch.setText("PyTorch CUDA Ready (Reinstall)")
+            set_prop(self.btn_install_torch, "variant", "")
+        elif is_gpu and info.get("torch_cuda_ready"):
+            self.btn_install_torch.setText(f"Switch PyTorch to {tag}")
+            set_prop(self.btn_install_torch, "variant", "")
+        elif (not is_gpu) and env_manager.is_pytorch_matching(info, "cpu"):
+            self.btn_install_torch.setText("PyTorch CPU Ready (Reinstall)")
+            set_prop(self.btn_install_torch, "variant", "")
+        else:
+            self.btn_install_torch.setText(
+                "Download PyTorch (CUDA)" if is_gpu else "Download PyTorch (CPU)"
+            )
+            set_prop(self.btn_install_torch, "variant", "primary")
+
+        if info:
+            gpu = info.get("gpu", {})
+            need_cuda_swap = (
+                is_gpu
+                and bool(gpu.get("has_nvidia"))
+                and not bool(info.get("torch_cuda_ready"))
+            )
+            all_ready = bool(info.get("all_deps_ready")) and not need_cuda_swap
+            set_prop(self.btn_install_all, "variant", "" if all_ready else "primary")
+
     def _on_compute_mode_toggled(self) -> None:
         is_gpu = self.rb_gpu.isChecked()
         self.lbl_cuda_wheel.setVisible(is_gpu)
         self.cmb_cuda.setVisible(is_gpu)
         self.cmb_cuda.setEnabled(is_gpu)
-        self.btn_install_torch.setText(
-            "Download PyTorch (CUDA)" if is_gpu else "Download PyTorch (CPU)"
-        )
         self._update_vram_banner()
+        self._update_torch_button()
         if self._env_info:
             self._render_dep_table(self._env_info)
         self.compute_mode_changed.emit(self.selected_device())
@@ -370,12 +399,26 @@ class SetupTab(QWidget):
         cuda_suffix = (" | " + " | ".join(cuda_parts)) if cuda_parts else ""
         self.lbl_gpu_detail.setText(f"{gpu['name']} ({vram_txt}{cuda_suffix})")
 
+        torch_err = str(info.get("torch_error", "") or "")
+        if torch_err and torch_err != self._last_torch_err:
+            self._last_torch_err = torch_err
+            self._append_log(f"[PyTorch Diagnostic] {torch_err}")
+        elif not torch_err:
+            self._last_torch_err = ""
+
         prev_tag = self.selected_cuda_tag() if self._mode_initialized else ""
         self.cmb_cuda.blockSignals(True)
         self.cmb_cuda.clear()
         for tag, label in env_manager.get_cuda_wheel_options(gpu):
             self.cmb_cuda.addItem(label, tag)
-        target_tag = gpu.get("recommended_cuda", "") if not self._mode_initialized else prev_tag
+        if not self._mode_initialized:
+            target_tag = gpu.get("recommended_cuda", "")
+            if info.get("torch_cuda_ready") and info.get("torch_cuda_version"):
+                inst_ver = env_manager.parse_cuda_tag(str(info["torch_cuda_version"]))
+                if inst_ver is not None:
+                    target_tag = env_manager.cuda_tuple_to_tag(inst_ver)
+        else:
+            target_tag = prev_tag
         if target_tag and target_tag != "cpu":
             c_idx = self.cmb_cuda.findData(target_tag)
             if c_idx >= 0:
@@ -403,6 +446,7 @@ class SetupTab(QWidget):
             self._on_compute_mode_toggled()
         else:
             self._update_vram_banner()
+            self._update_torch_button()
 
         self._render_dep_table(info)
 
@@ -513,6 +557,38 @@ class SetupTab(QWidget):
             return
         cuda_tag = self.selected_cuda_tag()
         drv_cuda = self._env_info.get("gpu", {}).get("driver_cuda", "")
+        if group_key == "pytorch":
+            torch_ver = str(self._env_info.get("torch_version", "") or "")
+            if env_manager.is_pytorch_matching(self._env_info, cuda_tag):
+                ans = QMessageBox.question(
+                    self,
+                    "PyTorch Already Installed",
+                    f"PyTorch ({torch_ver}) is already installed and ready in .venv for {cuda_tag}.\n\n"
+                    "Reinstall anyway?",
+                    QMessageBox.Yes | QMessageBox.No,
+                    QMessageBox.No,
+                )
+                if ans != QMessageBox.Yes:
+                    return
+            elif (
+                self.selected_device() == "cuda"
+                and f"+{cuda_tag.lower()}" in torch_ver.lower()
+                and not self._env_info.get("torch_cuda_ready")
+            ):
+                err_note = f"\n\nDiagnostic: {self._env_info['torch_error']}" if self._env_info.get("torch_error") else ""
+                ans = QMessageBox.warning(
+                    self,
+                    "CUDA Wheel Already Installed (Not Active)",
+                    f"PyTorch {torch_ver} is already installed in .venv, yet torch.cuda.is_available() "
+                    "returned False. Reinstalling the exact same wheel usually won't fix a driver mismatch "
+                    "or missing Visual C++ Redistributable — consider choosing a lower CUDA tag (e.g. cu130 or cu128) "
+                    f"or updating your NVIDIA driver.{err_note}\n\nDownload/reinstall {cuda_tag} anyway?",
+                    QMessageBox.Yes | QMessageBox.No,
+                    QMessageBox.No,
+                )
+                if ans != QMessageBox.Yes:
+                    return
+
         cmds = env_manager.build_install_commands(
             group_key,
             cuda_tag=cuda_tag,

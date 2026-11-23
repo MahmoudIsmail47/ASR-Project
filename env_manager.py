@@ -551,13 +551,31 @@ def build_install_command(
             "-m",
             "pip",
             "install",
-            "--no-cache-dir",
             "--index-url",
             idx,
             *DEPENDENCY_GROUPS[group_key]["packages"],
         ]
     # Non-PyTorch groups omit --upgrade so pip keeps the already-installed CUDA torch wheel intact
     return [str(py), "-m", "pip", "install", *DEPENDENCY_GROUPS[group_key]["packages"]]
+
+
+def is_pytorch_matching(env_info: dict, target_cuda_tag: str) -> bool:
+    """Return True when .venv already has PyTorch installed matching target_cuda_tag ('cpu' or 'cuXXX')."""
+    if not env_info or not env_info.get("groups", {}).get("pytorch", {}).get("ready", False):
+        return False
+    cuda_ready = bool(env_info.get("torch_cuda_ready", False))
+    torch_ver = str(env_info.get("torch_version", "") or "").lower()
+    torch_cu = str(env_info.get("torch_cuda_version", "") or "")
+    tag = (target_cuda_tag or "").strip().lower()
+    if tag == "cpu":
+        return (not cuda_ready) and ("+cu" not in torch_ver)
+    if not cuda_ready:
+        return False
+    if f"+{tag}" in torch_ver:
+        return True
+    parsed_target = parse_cuda_tag(tag)
+    parsed_installed = parse_cuda_tag(torch_cu)
+    return parsed_target is not None and parsed_installed is not None and parsed_target == parsed_installed
 
 
 def build_pytorch_smart_install_command(
@@ -578,7 +596,7 @@ def build_pytorch_smart_install_command(
         "for tag in tags:\n"
         "    idx = f'https://download.pytorch.org/whl/{tag}'\n"
         "    print(f'Trying PyTorch CUDA index: {idx} ...', flush=True)\n"
-        "    res = subprocess.run([sys.executable, '-m', 'pip', 'install', '--no-cache-dir', '--index-url', idx, *pkgs])\n"
+        "    res = subprocess.run([sys.executable, '-m', 'pip', 'install', '--index-url', idx, *pkgs])\n"
         "    if res.returncode == 0:\n"
         "        try:\n"
         "            import torch\n"
@@ -707,6 +725,7 @@ def check_environment(
     torch_cuda_ready = False
     torch_version = ""
     torch_cuda_version = ""
+    torch_error = ""
     if py.is_file():
         probe_payload = {gk: gmeta["imports"] for gk, gmeta in DEPENDENCY_GROUPS.items()}
         probe_code = (
@@ -720,6 +739,7 @@ def check_environment(
             "cuda_ver = ''\n"
             "gpu_name = ''\n"
             "gpu_vram = 0\n"
+            "torch_err = ''\n"
             "if importlib.util.find_spec('torch') is not None:\n"
             "    try:\n"
             "        import torch\n"
@@ -729,11 +749,12 @@ def check_environment(
             "        if cuda_ok:\n"
             "            gpu_name = str(torch.cuda.get_device_name(0))\n"
             "            gpu_vram = int(torch.cuda.get_device_properties(0).total_memory // (1024 * 1024))\n"
-            "    except Exception:\n"
-            "        pass\n"
+            "    except Exception as exc:\n"
+            "        torch_err = f'{type(exc).__name__}: {exc}'\n"
             "payload = {\n"
             "    'missing': res, 'cuda_ok': cuda_ok, 'torch_ver': torch_ver,\n"
             "    'cuda_ver': cuda_ver, 'gpu_name': gpu_name, 'gpu_vram': gpu_vram,\n"
+            "    'torch_err': torch_err,\n"
             "}\n"
             "print('__ENV_JSON__:' + json.dumps(payload))\n"
         )
@@ -755,6 +776,7 @@ def check_environment(
                     torch_cuda_ready = bool(parsed.get("cuda_ok", False))
                     torch_version = str(parsed.get("torch_ver", "") or "")
                     torch_cuda_version = str(parsed.get("cuda_ver", "") or "")
+                    torch_error = str(parsed.get("torch_err", "") or "")
                     if not gpu.get("has_nvidia") and torch_cuda_ready and parsed.get("gpu_name"):
                         drv_ver = parse_cuda_tag(torch_cuda_version)
                         tk_ver = parse_cuda_tag(str(gpu.get("toolkit_cuda", "")))
@@ -771,8 +793,8 @@ def check_environment(
                         if gk in groups_status:
                             groups_status[gk]["missing"] = miss
                             groups_status[gk]["ready"] = len(miss) == 0
-        except Exception:
-            pass
+        except Exception as exc:
+            torch_error = f"{type(exc).__name__}: {exc}"
 
     return {
         "app_root": str(root),
@@ -783,6 +805,7 @@ def check_environment(
         "torch_cuda_ready": torch_cuda_ready,
         "torch_version": torch_version,
         "torch_cuda_version": torch_cuda_version,
+        "torch_error": torch_error,
         "ffmpeg": ffmpeg_info,
         "groups": groups_status,
         "models": models,

@@ -49,10 +49,18 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence("Ctrl+S"), self, activated=self._save_active_project)
         self.refresh_video_list()
 
-        # Sync initial environment & open Setup tab if .venv or dependencies are missing
+        # Sync initial environment & open Pipeline directly when dependencies + compute mode are ready
         init_info = self.setup_tab.env_info()
         self.pipeline_tab.sync_environment(init_info, self.setup_tab.selected_device())
-        if not init_info.get("all_deps_ready", False):
+        deps_ready = bool(init_info.get("all_deps_ready", False))
+        cuda_ok_or_cpu = (
+            self.setup_tab.selected_device() == "cpu"
+            or not init_info.get("gpu", {}).get("has_nvidia", False)
+            or bool(init_info.get("torch_cuda_ready", False))
+        )
+        if deps_ready and cuda_ok_or_cpu:
+            self.tabs.setCurrentWidget(self.pipeline_tab)
+        else:
             self.tabs.setCurrentWidget(self.setup_tab)
 
     def _build_ui(self) -> None:
