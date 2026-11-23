@@ -28,7 +28,7 @@ from gui.pipeline_tab import PipelineTab
 from gui.regions_tab import RegionsTab
 from gui.review_tab import ReviewTab
 from gui.setup_tab import SetupTab
-from gui.theme import apply_theme, set_prop
+from gui.theme import apply_pointer_cursors, apply_theme, set_prop
 from project_state import (
     CorpusProject,
     discover_videos,
@@ -167,6 +167,7 @@ class MainWindow(QMainWindow):
         self.pipeline_tab.pipeline_completed.connect(self._on_pipeline_completed)
         self.regions_tab.project_modified.connect(self._on_project_modified_from_regions)
         self.review_tab.project_modified.connect(self._on_project_modified_from_review)
+        apply_pointer_cursors(self)
 
     def refresh_video_list(self, select_dir: Optional[str] = None, preserve_current: bool = False) -> None:
         app_root = env_manager.get_app_root()

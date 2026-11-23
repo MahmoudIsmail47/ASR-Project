@@ -538,6 +538,7 @@ class SetupTab(QWidget):
             c_lay = QHBoxLayout(cell_wrap)
             c_lay.setContentsMargins(6, 4, 6, 4)
             btn = QPushButton(btn_txt)
+            btn.setCursor(Qt.PointingHandCursor)
             set_prop(btn, "tablebtn", "true")
             if btn_primary:
                 set_prop(btn, "variant", "primary")

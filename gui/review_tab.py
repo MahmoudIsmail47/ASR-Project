@@ -1,6 +1,6 @@
 # gui/review_tab.py -- Step 8 Human Review, Audio Playback, Overrides & Step 7 Export
 import json
-from typing import List, Optional
+from typing import Dict, List, Optional
 from PySide6.QtCore import Qt, QUrl, Signal
 from PySide6.QtGui import QColor, QKeySequence, QShortcut
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
@@ -30,13 +30,15 @@ from PySide6.QtWidgets import (
 )
 
 import env_manager
-from gui.theme import set_prop
+from gui.theme import apply_pointer_cursors, set_prop
 from gui.workers import SubprocessWorker
 from project_state import (
     CorpusProject,
     SEGMENT_LABELS,
     SNR_LABELS,
+    assemble_diff_choices,
     highlight_word_diffs,
+    render_interactive_word_diffs,
 )
 
 
@@ -95,6 +97,7 @@ class SummaryAuditDialog(QDialog):
         btn_close = QPushButton("Close")
         btn_close.clicked.connect(self.accept)
         lay.addWidget(btn_close, alignment=Qt.AlignRight)
+        apply_pointer_cursors(self)
 
 
 class ReviewTab(QWidget):
@@ -108,6 +111,8 @@ class ReviewTab(QWidget):
         self.project: Optional[CorpusProject] = None
         self._filtered_items: List[dict] = []
         self._current_id: Optional[str] = None
+        self._diff_chunks: List[dict] = []
+        self._diff_choices: Dict[int, str] = {}
         self._preview_idx = 0
         self._worker: Optional[SubprocessWorker] = None
 
@@ -142,6 +147,9 @@ class ReviewTab(QWidget):
 
         self.chk_forced = QCheckBox("Forced Cuts Only")
         self.chk_snr_dis = QCheckBox("SNR Disagreements")
+        for chk in (self.chk_forced, self.chk_snr_dis):
+            set_prop(chk, "toggle", "true")
+            chk.setCursor(Qt.PointingHandCursor)
         self.txt_search = QLineEdit()
         self.txt_search.setPlaceholderText("Search seg_id, dialect, or transcript...")
         flt.addWidget(self.chk_forced)
@@ -303,22 +311,49 @@ class ReviewTab(QWidget):
         set_prop(self.lbl_metrics, "muted", "true")
         asr_lay.addWidget(self.lbl_metrics)
 
-        diff_row = QHBoxLayout()
-        col_a = QVBoxLayout()
+        self.lbl_diff_hint = QLabel(
+            "Click any highlighted phrase in ASR-A or ASR-B to pick per-diff (green = chosen), "
+            "or choose full A / B below."
+        )
+        set_prop(self.lbl_diff_hint, "muted", "true")
+        self.lbl_diff_hint.setWordWrap(True)
+        asr_lay.addWidget(self.lbl_diff_hint)
+
+        asr_split = QSplitter(Qt.Vertical)
+        diff_split = QSplitter(Qt.Horizontal)
+
+        col_a_w = QWidget()
+        col_a = QVBoxLayout(col_a_w)
+        col_a.setContentsMargins(0, 0, 4, 0)
         col_a.addWidget(QLabel("ASR-A (Cohere INT4):"))
         self.view_a = QTextBrowser()
-        self.view_a.setMinimumHeight(72)
-        self.view_a.setMaximumHeight(110)
-        col_a.addWidget(self.view_a)
-        col_b = QVBoxLayout()
+        self.view_a.setMinimumHeight(185)
+        self.view_a.setOpenLinks(False)
+        self.view_a.setOpenExternalLinks(False)
+        self.view_a.anchorClicked.connect(self._on_diff_anchor_clicked)
+        col_a.addWidget(self.view_a, 1)
+
+        col_b_w = QWidget()
+        col_b = QVBoxLayout(col_b_w)
+        col_b.setContentsMargins(4, 0, 0, 0)
         col_b.addWidget(QLabel("ASR-B (Audar Flash):"))
         self.view_b = QTextBrowser()
-        self.view_b.setMinimumHeight(72)
-        self.view_b.setMaximumHeight(110)
-        col_b.addWidget(self.view_b)
-        diff_row.addLayout(col_a)
-        diff_row.addLayout(col_b)
-        asr_lay.addLayout(diff_row)
+        self.view_b.setMinimumHeight(185)
+        self.view_b.setOpenLinks(False)
+        self.view_b.setOpenExternalLinks(False)
+        self.view_b.anchorClicked.connect(self._on_diff_anchor_clicked)
+        col_b.addWidget(self.view_b, 1)
+
+        diff_split.addWidget(col_a_w)
+        diff_split.addWidget(col_b_w)
+        diff_split.setStretchFactor(0, 1)
+        diff_split.setStretchFactor(1, 1)
+        asr_split.addWidget(diff_split)
+
+        bottom_edit_w = QWidget()
+        be_lay = QVBoxLayout(bottom_edit_w)
+        be_lay.setContentsMargins(0, 4, 0, 0)
+        be_lay.setSpacing(6)
 
         pick_row = QHBoxLayout()
         self.btn_pick_a = QPushButton("Choose A (Ctrl+1)")
@@ -332,22 +367,32 @@ class ReviewTab(QWidget):
         self.btn_diff.clicked.connect(lambda: self._choose("difficult"))
         for b in (self.btn_pick_a, self.btn_pick_b, self.btn_diff):
             pick_row.addWidget(b)
-        asr_lay.addLayout(pick_row)
+        be_lay.addLayout(pick_row)
 
-        asr_lay.addWidget(QLabel("Final Transcript:"))
+        be_lay.addWidget(QLabel("Final Transcript:"))
         self.txt_final = QTextEdit()
         self.txt_final.setLayoutDirection(Qt.RightToLeft)
-        self.txt_final.setMinimumHeight(68)
-        self.txt_final.setMaximumHeight(105)
-        asr_lay.addWidget(self.txt_final)
+        self.txt_final.setMinimumHeight(110)
+        be_lay.addWidget(self.txt_final, 1)
 
         save_row = QHBoxLayout()
-        self.btn_save_edit = QPushButton("Accept Custom Edit (Ctrl+Return)")
+        self.btn_save_edit = QPushButton("Accept Mixed / Custom Edit (Ctrl+Return)")
         set_prop(self.btn_save_edit, "variant", "success")
         self.btn_save_edit.clicked.connect(lambda: self._choose("edit"))
+        self.btn_reset_diffs = QPushButton("Reset Diff Picks")
+        self.btn_reset_diffs.setToolTip("Clear per-diff A/B selections and restore default draft.")
+        self.btn_reset_diffs.clicked.connect(self._reset_diff_picks)
+        self.lbl_diff_status = QLabel("")
+        set_prop(self.lbl_diff_status, "muted", "true")
         save_row.addWidget(self.btn_save_edit)
-        save_row.addStretch(1)
-        asr_lay.addLayout(save_row)
+        save_row.addWidget(self.btn_reset_diffs)
+        save_row.addWidget(self.lbl_diff_status, 1)
+        be_lay.addLayout(save_row)
+
+        asr_split.addWidget(bottom_edit_w)
+        asr_split.setStretchFactor(0, 3)
+        asr_split.setStretchFactor(1, 2)
+        asr_lay.addWidget(asr_split, 1)
 
         rlay.addWidget(asr_box, 1)
 
@@ -406,6 +451,9 @@ class ReviewTab(QWidget):
         if self._current_id and self.project.find_item(self._current_id):
             self._load_item(self._current_id)
         elif not self._filtered_items:
+            self._diff_chunks = []
+            self._diff_choices = {}
+            self.lbl_diff_status.clear()
             self.txt_seg_id.clear()
             self.txt_final.clear()
             self.view_a.clear()
@@ -536,9 +584,66 @@ class ReviewTab(QWidget):
             f"Word Diff: {it.get('word_diff', '-')} | Status: {it['status']} ({it.get('transcript_source', '')})"
         )
 
-        ha, hb = highlight_word_diffs(str(it.get("asr_a", "")), str(it.get("asr_b", "")))
+        self._diff_choices = {}
+        self._refresh_diff_views(it)
+        seed_text = str(it.get("final_transcript") or it.get("asr_a") or "")
+        self.txt_final.setPlainText(seed_text)
+
+    def _refresh_diff_views(self, it: dict) -> None:
+        sb_a = self.view_a.verticalScrollBar().value()
+        sb_b = self.view_b.verticalScrollBar().value()
+        ha, hb, chunks = render_interactive_word_diffs(
+            str(it.get("asr_a", "")),
+            str(it.get("asr_b", "")),
+            self._diff_choices,
+        )
+        self._diff_chunks = chunks
         self.view_a.setHtml(ha)
         self.view_b.setHtml(hb)
+        self.view_a.verticalScrollBar().setValue(sb_a)
+        self.view_b.verticalScrollBar().setValue(sb_b)
+
+        n_diffs = sum(1 for c in chunks if c["kind"] == "diff")
+        if n_diffs == 0:
+            self.lbl_diff_status.setText("No word diffs")
+        elif self._diff_choices:
+            n_b = sum(1 for v in self._diff_choices.values() if v == "b")
+            self.lbl_diff_status.setText(
+                f"Picked {len(self._diff_choices)}/{n_diffs} diffs ({n_b} from B) — press Accept to save"
+            )
+        else:
+            self.lbl_diff_status.setText(f"{n_diffs} diffs (defaulting unpicked to A)")
+
+    def _on_diff_anchor_clicked(self, url: QUrl) -> None:
+        if not self.project or not self._current_id:
+            return
+        it = self.project.find_item(self._current_id)
+        if not it:
+            return
+        raw = url.toString()
+        if not raw.startswith("pick:"):
+            return
+        parts = raw.split(":")
+        if len(parts) != 3 or parts[2] not in ("a", "b"):
+            return
+        try:
+            did = int(parts[1])
+        except ValueError:
+            return
+        self._diff_choices[did] = parts[2]
+        self._refresh_diff_views(it)
+        self.txt_final.setPlainText(
+            assemble_diff_choices(self._diff_chunks, self._diff_choices, default_side="a")
+        )
+
+    def _reset_diff_picks(self) -> None:
+        if not self.project or not self._current_id:
+            return
+        it = self.project.find_item(self._current_id)
+        if not it:
+            return
+        self._diff_choices = {}
+        self._refresh_diff_views(it)
         seed_text = str(it.get("final_transcript") or it.get("asr_a") or "")
         self.txt_final.setPlainText(seed_text)
 

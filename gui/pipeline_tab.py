@@ -164,6 +164,9 @@ class PipelineTab(QWidget):
         self.chk_dialect.setChecked(True)
         self.chk_4bit = QCheckBox("Force 4-bit Runtime Quantization")
         self.chk_4bit.setChecked(False)
+        for chk in (self.chk_squim, self.chk_dialect, self.chk_4bit):
+            set_prop(chk, "toggle", "true")
+            chk.setCursor(Qt.PointingHandCursor)
         opt_lay.addWidget(self.chk_squim, 2, 0, 1, 2)
         opt_lay.addWidget(self.chk_dialect, 2, 2, 1, 2)
         opt_lay.addWidget(self.chk_4bit, 2, 4, 1, 2)

@@ -1,5 +1,7 @@
 # gui/theme.py -- Dark card theme matching gui_preview.html for the PySide6 Desktop App
+from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QPalette
+from PySide6.QtWidgets import QCheckBox, QComboBox, QPushButton, QRadioButton, QTabBar
 
 COLORS = {
     "bg": "#0B1120",
@@ -156,13 +158,13 @@ QTabBar::tab:selected {
 }
 
 QPushButton {
-    background-color: #0F172A;
-    border: 1px solid #334155;
+    background-color: #1E293B;
+    border: 1px solid #475569;
     border-radius: 6px;
     padding: 6px 12px;
     min-height: 18px;
-    color: #E2E8F0;
-    font-weight: 500;
+    color: #F1F5F9;
+    font-weight: 600;
 }
 
 QPushButton[tablebtn="true"] {
@@ -173,12 +175,14 @@ QPushButton[tablebtn="true"] {
 }
 
 QPushButton:hover {
-    background-color: #1E293B;
-    border-color: #475569;
+    background-color: #283548;
+    border-color: #60A5FA;
+    color: #FFFFFF;
 }
 
 QPushButton:pressed {
-    background-color: #0B1120;
+    background-color: #0F172A;
+    border-color: #3B82F6;
 }
 
 QPushButton:disabled {
@@ -217,25 +221,27 @@ QPushButton[variant="success"]:hover {
 }
 
 QPushButton[variant="warning"] {
-    background-color: #0F172A;
+    background-color: #1F1606;
     border: 1px solid #D97706;
     color: #FBBF24;
     font-weight: 600;
 }
 
 QPushButton[variant="warning"]:hover {
-    background-color: #2A1B04;
+    background-color: #362306;
+    border-color: #FBBF24;
 }
 
 QPushButton[variant="danger"] {
-    background-color: #0F172A;
+    background-color: #210B0B;
     border: 1px solid #DC2626;
     color: #F87171;
     font-weight: 600;
 }
 
 QPushButton[variant="danger"]:hover {
-    background-color: #2B0A0A;
+    background-color: #3B1010;
+    border-color: #F87171;
 }
 
 QPushButton[variant="danger"]:disabled {
@@ -276,6 +282,11 @@ QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QTextEdit, QTextBrowser, QPlainT
 
 QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus, QTextEdit:focus, QPlainTextEdit:focus {
     border-color: #3B82F6;
+}
+
+QComboBox:hover {
+    border-color: #60A5FA;
+    background-color: #162033;
 }
 
 QLineEdit:read-only {
@@ -336,31 +347,60 @@ QCheckBox, QRadioButton {
 }
 
 QRadioButton[pill="true"], QCheckBox[toggle="true"] {
-    background-color: #162033;
+    background-color: #1E293B;
     border: 1px solid #475569;
     border-radius: 6px;
     padding: 5px 12px;
     min-height: 20px;
-    color: #CBD5E1;
-    font-weight: 500;
+    color: #E2E8F0;
+    font-weight: 600;
 }
 
 QRadioButton[pill="true"]:hover, QCheckBox[toggle="true"]:hover {
-    background-color: #1E293B;
+    background-color: #283548;
     border-color: #60A5FA;
-    color: #F8FAFC;
+    color: #FFFFFF;
 }
 
 QRadioButton[pill="true"]:checked, QCheckBox[toggle="true"]:checked {
-    background-color: #1E3A8A;
-    border: 1px solid #3B82F6;
+    background-color: #1D4ED8;
+    border: 1px solid #60A5FA;
     color: #FFFFFF;
     font-weight: 600;
 }
 
-QCheckBox::indicator, QRadioButton::indicator {
-    width: 15px;
-    height: 15px;
+QCheckBox::indicator {
+    width: 16px;
+    height: 16px;
+    border: 1.5px solid #64748B;
+    border-radius: 4px;
+    background-color: #0F172A;
+}
+
+QCheckBox::indicator:hover {
+    border-color: #60A5FA;
+}
+
+QCheckBox::indicator:checked {
+    background-color: #2563EB;
+    border: 1.5px solid #93C5FD;
+}
+
+QRadioButton::indicator {
+    width: 16px;
+    height: 16px;
+    border: 1.5px solid #64748B;
+    border-radius: 8px;
+    background-color: #0F172A;
+}
+
+QRadioButton::indicator:hover {
+    border-color: #60A5FA;
+}
+
+QRadioButton::indicator:checked {
+    background-color: #2563EB;
+    border: 2px solid #93C5FD;
 }
 
 QSplitter::handle {
@@ -443,6 +483,13 @@ def set_prop(widget, name: str, value: str) -> None:
         style.unpolish(widget)
         style.polish(widget)
     widget.update()
+
+
+def apply_pointer_cursors(root) -> None:
+    """Assign a pointing-hand cursor to every clickable control under root."""
+    clickable_types = (QPushButton, QCheckBox, QRadioButton, QComboBox, QTabBar)
+    for w in root.findChildren(clickable_types):
+        w.setCursor(Qt.PointingHandCursor)
 
 
 def apply_theme(app) -> None:

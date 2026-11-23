@@ -17,6 +17,7 @@ BASE_HPARAMS_REPO = "speechbrain/lang-id-voxlingua107-ecapa"
 SR = 16000
 MAX_DURATION_S = 30.0
 DIALECT_COLS = ["dialect", "dialect_conf", "dialect_top2"]
+CACHE_SCHEMA_VERSION = 2
 
 
 def default_device() -> str:
@@ -31,6 +32,9 @@ def parse_labels(labels_obj) -> List[str]:
     if isinstance(labels_obj, dict):
         if "id2label" in labels_obj and isinstance(labels_obj["id2label"], dict):
             return parse_labels(labels_obj["id2label"])
+        if "label2id" in labels_obj and isinstance(labels_obj["label2id"], dict):
+            items = sorted(labels_obj["label2id"].items(), key=lambda kv: int(kv[1]))
+            return [str(k) for k, _ in items]
         if "labels" in labels_obj and isinstance(labels_obj["labels"], list):
             return [str(x) for x in labels_obj["labels"]]
         if all(str(k).isdigit() for k in labels_obj.keys()):
@@ -55,6 +59,14 @@ class Adi20DialectTagger:
             from speechbrain.utils.fetching import LocalStrategy
         except ImportError:
             LocalStrategy = None
+        try:
+            from speechbrain.nnet.linear import Linear as SBLinear
+        except ImportError:
+            SBLinear = None
+        try:
+            from speechbrain.dataio.encoder import CategoricalEncoder
+        except ImportError:
+            CategoricalEncoder = None
 
         self.repo_id = repo_id
         self.device = device or default_device()
@@ -86,12 +98,51 @@ class Adi20DialectTagger:
         if os.name == "nt" and LocalStrategy is not None:
             hparam_kw["local_strategy"] = LocalStrategy.COPY
         classifier = EncoderClassifier.from_hparams(**hparam_kw)
-        in_features = getattr(classifier.mods.classifier.out, "in_features", 512)
-        classifier.mods.classifier.out = torch.nn.Linear(in_features, len(self.labels))
 
         weights_path = hf_hub_download(repo_id=repo_id, filename="model.safetensors")
         state_dict = load_file(weights_path)
-        classifier.load_state_dict(state_dict, strict=False)
+
+        clf_mod = (
+            classifier.get_submodule("mods.classifier")
+            if hasattr(classifier, "get_submodule")
+            else classifier.mods.classifier
+        )
+        cur_out = clf_mod["out"] if isinstance(clf_mod, dict) or (hasattr(clf_mod, "__getitem__") and not hasattr(clf_mod, "out")) else getattr(clf_mod, "out", None)
+        head_w = state_dict.get("mods.classifier.out.w.weight")
+        if head_w is None:
+            head_w = state_dict.get("mods.classifier.out.weight")
+        if head_w is not None and hasattr(head_w, "shape") and len(head_w.shape) == 2:
+            in_features = int(head_w.shape[1])
+        else:
+            in_features = getattr(getattr(cur_out, "w", cur_out), "in_features", 512)
+
+        use_sb_linear = (
+            "mods.classifier.out.w.weight" in state_dict
+            or (SBLinear is not None and "mods.classifier.out.weight" not in state_dict)
+        )
+        if use_sb_linear and SBLinear is not None:
+            new_head = SBLinear(n_neurons=len(self.labels), input_size=in_features)
+        else:
+            new_head = torch.nn.Linear(in_features, len(self.labels))
+
+        try:
+            clf_mod["out"] = new_head
+        except TypeError:
+            clf_mod.out = new_head
+
+        if CategoricalEncoder is not None and hasattr(classifier, "hparams"):
+            enc = CategoricalEncoder()
+            enc.update_from_iterable(self.labels)
+            classifier.hparams.label_encoder = enc
+
+        load_res = classifier.load_state_dict(state_dict, strict=False)
+        missing = list(getattr(load_res, "missing_keys", []) or [])
+        unexpected = list(getattr(load_res, "unexpected_keys", []) or [])
+        if any("classifier.out" in k for k in missing):
+            raise RuntimeError(
+                f"Dialect classifier head weights failed to load from {repo_id} "
+                f"(missing: {missing[:5]}, unexpected: {unexpected[:5]})"
+            )
         classifier.to(self.device)
         classifier.eval()
         self.classifier = classifier
@@ -189,7 +240,7 @@ def run(
     preds: Dict[str, dict] = {}
     if cache_path.is_file() and not force:
         loaded = json.loads(cache_path.read_text(encoding="utf-8"))
-        if loaded.get("model") == repo_id:
+        if loaded.get("model") == repo_id and loaded.get("schema_version") == CACHE_SCHEMA_VERSION:
             preds = dict(loaded.get("preds", {}))
 
     missing_rows = [r for r in df.itertuples() if r.seg_id not in preds]
@@ -212,7 +263,11 @@ def run(
                 preds[r.seg_id] = res
                 if idx % 20 == 0 or idx == len(missing_rows):
                     cache_path.write_text(
-                        json.dumps({"model": repo_id, "preds": preds}, ensure_ascii=False, indent=2),
+                        json.dumps(
+                            {"model": repo_id, "schema_version": CACHE_SCHEMA_VERSION, "preds": preds},
+                            ensure_ascii=False,
+                            indent=2,
+                        ),
                         encoding="utf-8",
                     )
         finally:

@@ -14,7 +14,12 @@ import soundfile as sf
 import torch
 from tqdm import tqdm
 
-from dialect import DEFAULT_MODEL as DEFAULT_DIALECT_MODEL, DIALECT_COLS, Adi20DialectTagger
+from dialect import (
+    CACHE_SCHEMA_VERSION as DIALECT_CACHE_VERSION,
+    DEFAULT_MODEL as DEFAULT_DIALECT_MODEL,
+    DIALECT_COLS,
+    Adi20DialectTagger,
+)
 
 SR = 16000
 DEFAULT_MODEL_A = "NAMAA-Space/cohere-transcribe-arabic-07-2026-int4"
@@ -1190,7 +1195,7 @@ def run(
         d_cache_path = Path(f"{stem}_dialect_cache.json")
         if d_cache_path.is_file() and not force:
             dc = json.loads(d_cache_path.read_text(encoding="utf-8"))
-            if dc.get("model") == dialect_model:
+            if dc.get("model") == dialect_model and dc.get("schema_version") == DIALECT_CACHE_VERSION:
                 dialect_preds = dict(dc.get("preds", {}))
         missing_d = [sid for sid in df_in["seg_id"] if sid not in dialect_preds]
         if missing_d:
@@ -1201,7 +1206,11 @@ def run(
                     if idx % 20 == 0 or idx == len(missing_d):
                         d_cache_path.write_text(
                             json.dumps(
-                                {"model": dialect_model, "preds": dialect_preds},
+                                {
+                                    "model": dialect_model,
+                                    "schema_version": DIALECT_CACHE_VERSION,
+                                    "preds": dialect_preds,
+                                },
                                 ensure_ascii=False,
                                 indent=2,
                             ),

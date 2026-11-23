@@ -137,6 +137,98 @@ def highlight_word_diffs(text_a: str, text_b: str) -> Tuple[str, str]:
     )
 
 
+def compute_word_diff_chunks(text_a: str, text_b: str) -> List[dict]:
+    """Split text_a and text_b into ordered equal/diff chunks with sequential diff IDs."""
+    wa = (text_a or "").split()
+    wb = (text_b or "").split()
+    sm = difflib.SequenceMatcher(a=wa, b=wb)
+    chunks: List[dict] = []
+    diff_id = 0
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        seg_a = " ".join(wa[i1:i2])
+        seg_b = " ".join(wb[j1:j2])
+        if tag == "equal":
+            if seg_a:
+                chunks.append({"kind": "equal", "tag": "equal", "a": seg_a, "b": seg_b, "diff_id": None})
+        else:
+            chunks.append({"kind": "diff", "tag": tag, "a": seg_a, "b": seg_b, "diff_id": diff_id})
+            diff_id += 1
+    return chunks
+
+
+def assemble_diff_choices(
+    chunks: List[dict],
+    choices: Optional[Dict[int, str]] = None,
+    default_side: str = "a",
+) -> str:
+    """Assemble final transcript from diff chunks and per-diff A/B choices."""
+    picked = choices or {}
+    parts: List[str] = []
+    for c in chunks:
+        if c["kind"] == "equal":
+            txt = c["a"]
+        else:
+            side = picked.get(c["diff_id"], default_side)
+            txt = c["b"] if side == "b" else c["a"]
+        if txt:
+            parts.append(txt)
+    return " ".join(parts)
+
+
+def render_interactive_word_diffs(
+    text_a: str,
+    text_b: str,
+    choices: Optional[Dict[int, str]] = None,
+) -> Tuple[str, str, List[dict]]:
+    """Render clickable RTL HTML diff views for ASR-A and ASR-B plus parsed chunk metadata."""
+    chunks = compute_word_diff_chunks(text_a, text_b)
+    picked = choices or {}
+    out_a: List[str] = []
+    out_b: List[str] = []
+
+    def _anchor(did: int, side: str, label_html: str, style: str) -> str:
+        return f'<a href="pick:{did}:{side}" style="{style}">{label_html}</a>'
+
+    for c in chunks:
+        if c["kind"] == "equal":
+            esc = html.escape(c["a"])
+            out_a.append(esc)
+            out_b.append(esc)
+            continue
+
+        did = int(c["diff_id"])
+        tag = c["tag"]
+        sel = picked.get(did)
+        txt_a = html.escape(c["a"]) if c["a"] else ("✓ omitted" if sel == "a" else "omit")
+        txt_b = html.escape(c["b"]) if c["b"] else ("✓ omitted" if sel == "b" else "omit")
+
+        if sel == "a":
+            st_a = "background:#14532D;color:#BBF7D0;border:1px solid #22C55E;font-weight:700;text-decoration:none;padding:1px 6px;border-radius:4px;"
+            st_b = "background:#1E293B;color:#64748B;text-decoration:line-through;padding:1px 6px;border-radius:4px;"
+        elif sel == "b":
+            st_a = "background:#1E293B;color:#64748B;text-decoration:line-through;padding:1px 6px;border-radius:4px;"
+            st_b = "background:#14532D;color:#BBF7D0;border:1px solid #22C55E;font-weight:700;text-decoration:none;padding:1px 6px;border-radius:4px;"
+        elif tag == "replace":
+            st_a = "background:#713F12;color:#FEF08A;text-decoration:underline;padding:1px 6px;border-radius:4px;"
+            st_b = st_a
+        elif tag == "delete":
+            st_a = "background:#7F1D1D;color:#FECACA;text-decoration:underline;padding:1px 6px;border-radius:4px;"
+            st_b = "background:#1E293B;color:#94A3B8;border:1px dashed #475569;text-decoration:none;padding:1px 5px;border-radius:4px;font-size:12px;"
+        else:  # insert
+            st_a = "background:#1E293B;color:#94A3B8;border:1px dashed #475569;text-decoration:none;padding:1px 5px;border-radius:4px;font-size:12px;"
+            st_b = "background:#1E3A8A;color:#BFDBFE;text-decoration:underline;padding:1px 6px;border-radius:4px;"
+
+        out_a.append(_anchor(did, "a", txt_a if c["a"] else f"[{txt_a}]", st_a))
+        out_b.append(_anchor(did, "b", txt_b if c["b"] else f"[{txt_b}]", st_b))
+
+    wrap_style = "font-size:15px;line-height:1.9;color:#F1F5F9;"
+    return (
+        f'<div dir="rtl" style="{wrap_style}">{" ".join(out_a) or "<i>(empty)</i>"}</div>',
+        f'<div dir="rtl" style="{wrap_style}">{" ".join(out_b) or "<i>(empty)</i>"}</div>',
+        chunks,
+    )
+
+
 def _is_source_media(p: Path) -> bool:
     if not p.is_file():
         return False
