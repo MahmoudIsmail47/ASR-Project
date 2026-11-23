@@ -6,12 +6,20 @@ import difflib
 import html
 import json
 import math
+import re
+import shutil
+import urllib.parse
 import wave
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 SR = 16000
-VIDEO_EXTS = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v", ".flv", ".ts", ".wmv"}
+VIDEO_EXTS = {
+    ".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v",
+    ".flv", ".ts", ".wmv", ".mpg", ".mpeg", ".3gp",
+}
+AUDIO_EXTS = {".wav", ".mp3", ".m4a", ".flac", ".ogg", ".opus", ".aac", ".wma"}
+MEDIA_EXTS = VIDEO_EXTS | AUDIO_EXTS
 REGION_LABELS = ["speech", "music", "silence", "mixed"]
 SEGMENT_LABELS = ["speech", "mixed", "music"]
 SNR_LABELS = ["clean", "noisy"]
@@ -129,8 +137,17 @@ def highlight_word_diffs(text_a: str, text_b: str) -> Tuple[str, str]:
     )
 
 
+def _is_source_media(p: Path) -> bool:
+    if not p.is_file():
+        return False
+    low = p.name.lower()
+    if low == "audio.wav" or low.endswith(".part") or low.endswith(".ytdl"):
+        return False
+    return p.suffix.lower() in MEDIA_EXTS
+
+
 def find_video_in_folder(folder: Path) -> Optional[Path]:
-    """Locate the video file inside folder (respecting meta.json and renamed filenames)."""
+    """Locate the video or source audio file inside folder (respecting meta.json and renamed filenames)."""
     folder = Path(folder)
     if not folder.is_dir():
         return None
@@ -141,26 +158,20 @@ def find_video_in_folder(folder: Path) -> Optional[Path]:
             vp = meta.get("video_path")
             if vp:
                 p = Path(vp)
-                if p.is_file() and p.suffix.lower() in VIDEO_EXTS:
+                if _is_source_media(p):
                     return p
                 rel = folder / p.name
-                if rel.is_file() and rel.suffix.lower() in VIDEO_EXTS:
+                if _is_source_media(rel):
                     return rel
         except Exception:
             pass
 
-    named = [
-        p for p in folder.glob("video.*")
-        if p.is_file() and p.suffix.lower() in VIDEO_EXTS
-    ]
+    named = [p for p in folder.glob("video.*") if _is_source_media(p)]
     if named:
         named.sort(key=lambda p: p.stat().st_mtime, reverse=True)
         return named[0]
 
-    any_vid = [
-        p for p in folder.iterdir()
-        if p.is_file() and p.suffix.lower() in VIDEO_EXTS
-    ]
+    any_vid = [p for p in folder.iterdir() if _is_source_media(p)]
     if any_vid:
         any_vid.sort(key=lambda p: p.stat().st_mtime, reverse=True)
         return any_vid[0]
@@ -209,6 +220,131 @@ def load_last_project(app_root: Optional[Path] = None) -> Optional[Path]:
             return vp
     except Exception:
         pass
+    return None
+
+
+_YT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+_DROP_URL_PARAMS = {"si", "pp", "t", "feature", "ab_channel", "list", "index"}
+
+
+def extract_youtube_id(url: str) -> Optional[str]:
+    """Extract canonical 11-char YouTube video ID from watch/youtu.be/shorts/live/embed URLs."""
+    raw = (url or "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = urllib.parse.urlparse(raw)
+    except Exception:
+        return None
+    host = parsed.netloc.lower()
+    if host.startswith("www."):
+        host = host[4:]
+    path_parts = [p for p in parsed.path.split("/") if p]
+    cand = None
+    if host == "youtu.be" and path_parts:
+        cand = path_parts[0]
+    elif host in ("youtube.com", "m.youtube.com", "music.youtube.com", "youtube-nocookie.com"):
+        if path_parts[:1] == ["watch"]:
+            qs = urllib.parse.parse_qs(parsed.query)
+            cand = (qs.get("v") or [None])[0]
+        elif len(path_parts) >= 2 and path_parts[0] in ("shorts", "live", "embed", "v"):
+            cand = path_parts[1]
+    if cand and _YT_ID_RE.match(cand):
+        return cand
+    return None
+
+
+def normalize_video_url(url: str) -> str:
+    """Normalize a video URL by lowercasing scheme/host and stripping transient tracking query params."""
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urllib.parse.urlparse(raw)
+    except Exception:
+        return raw.rstrip("/")
+    if not parsed.scheme or not parsed.netloc:
+        return raw.rstrip("/")
+    pairs = [
+        (k, v)
+        for k, v in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+        if k.lower() not in _DROP_URL_PARAMS
+    ]
+    pairs.sort()
+    clean_query = urllib.parse.urlencode(pairs)
+    clean_path = parsed.path.rstrip("/")
+    return urllib.parse.urlunparse((
+        parsed.scheme.lower(),
+        parsed.netloc.lower(),
+        clean_path,
+        parsed.params,
+        clean_query,
+        "",
+    ))
+
+
+def find_existing_download(url: str, out_root: Path = Path("data")) -> Optional[dict]:
+    """Return existing saved metadata if url already has a downloaded video under out_root."""
+    clean_url = (url or "").strip()
+    root = Path(out_root)
+    if not clean_url or not root.is_dir():
+        return None
+    norm_url = normalize_video_url(clean_url)
+    yt_id = extract_youtube_id(clean_url)
+
+    for sub in sorted(root.iterdir()):
+        if not sub.is_dir() or sub.name.startswith("."):
+            continue
+        vid_path = find_video_in_folder(sub)
+        if vid_path is None:
+            continue
+        meta_path = sub / "meta.json"
+        meta: dict = {}
+        meta_existed = meta_path.is_file()
+        if meta_existed:
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            except Exception:
+                meta = {}
+
+        raw_links = [str(meta.get("link") or "").strip(), str(meta.get("source_url") or "").strip()]
+        norm_links = {normalize_video_url(lk) for lk in raw_links if lk}
+        url_match = clean_url in raw_links or (bool(norm_url) and norm_url in norm_links)
+
+        candidate_ids = {
+            str(meta.get("video_id") or "").strip(),
+            str(meta.get("original_video_id") or "").strip(),
+            sub.name,
+            extract_youtube_id(raw_links[0]) or "",
+            extract_youtube_id(raw_links[1]) or "",
+        }
+        id_match = bool(yt_id) and yt_id in candidate_ids
+        if not (url_match or id_match):
+            continue
+
+        changed = not meta_existed
+        resolved_dir = str(sub.resolve())
+        resolved_vid = str(vid_path.resolve())
+        if not meta.get("video_id"):
+            meta["video_id"] = sub.name
+            changed = True
+        if not meta.get("link"):
+            meta["link"] = clean_url
+            changed = True
+        if not meta.get("source_url"):
+            meta["source_url"] = clean_url
+            changed = True
+        if meta.get("out_dir") != resolved_dir:
+            meta["out_dir"] = resolved_dir
+            changed = True
+        if meta.get("video_path") != resolved_vid:
+            meta["video_path"] = resolved_vid
+            changed = True
+        if changed:
+            tmp_meta = sub / "meta.json.tmp"
+            tmp_meta.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp_meta.replace(meta_path)
+        return meta
     return None
 
 
@@ -380,6 +516,103 @@ def rename_video_project(video_dir: Path, new_name: str) -> Path:
                 pass
 
     return new_dir
+
+
+def _sanitize_folder_stem(stem: str) -> str:
+    clean = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", (stem or "").strip())
+    clean = re.sub(r"\s+", " ", clean).strip(". ")
+    return clean or "local_video"
+
+
+def import_local_video(
+    source_path: Path,
+    out_root: Path = Path("data"),
+    custom_name: Optional[str] = None,
+) -> dict:
+    """Copy a local video/audio file into data/<name>/, write meta.json immediately, and persist project selection."""
+    src = Path(source_path).resolve()
+    if not src.is_file():
+        raise FileNotFoundError(f"Local media file not found: {src}")
+    ext = src.suffix.lower()
+    if ext not in MEDIA_EXTS:
+        raise ValueError(f"Unsupported media format '{ext}'. Supported: {', '.join(sorted(MEDIA_EXTS))}")
+
+    root = Path(out_root).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+
+    # Reuse existing imported folder if this exact local file was already imported
+    for sub in sorted(root.iterdir()):
+        if not sub.is_dir() or sub.name.startswith("."):
+            continue
+        meta_p = sub / "meta.json"
+        if not meta_p.is_file():
+            continue
+        try:
+            existing = json.loads(meta_p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if str(existing.get("source_local_path") or "") != str(src):
+            continue
+        if find_video_in_folder(sub) is None:
+            continue
+        if custom_name and custom_name.strip():
+            target_name = validate_video_name(custom_name)
+            if sub.name != target_name:
+                sub = rename_video_project(sub, target_name)
+                existing = json.loads((sub / "meta.json").read_text(encoding="utf-8"))
+        save_last_project(sub, root.parent)
+        return existing
+
+    base_name = (
+        validate_video_name(custom_name)
+        if (custom_name and custom_name.strip())
+        else validate_video_name(_sanitize_folder_stem(src.stem))
+    )
+    out_dir = root / base_name
+    suffix_idx = 2
+    while out_dir.exists():
+        out_dir = root / f"{base_name}_{suffix_idx}"
+        suffix_idx += 1
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    folder_name = out_dir.name
+    dst_name = f"{folder_name}_src{ext}" if (folder_name.lower() == "audio" and ext == ".wav") else f"{folder_name}{ext}"
+    dst_path = out_dir / dst_name
+    shutil.copy2(str(src), str(dst_path))
+
+    meta = {
+        "link": "",
+        "source_url": "",
+        "source_local_path": str(src),
+        "source_type": "local",
+        "title": src.stem,
+        "channel": "Local File",
+        "duration_sec": None,
+        "license": "Local",
+        "video_id": folder_name,
+        "video_path": str(dst_path.resolve()),
+        "out_dir": str(out_dir.resolve()),
+    }
+    meta_path = out_dir / "meta.json"
+    tmp_meta = out_dir / "meta.json.tmp"
+    tmp_meta.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp_meta.replace(meta_path)
+    save_last_project(out_dir, root.parent)
+    return meta
+
+
+def next_pipeline_steps(video_dir: Optional[Path]) -> List[int]:
+    """Return remaining pipeline steps [s..6] starting from the earliest incomplete step."""
+    if video_dir is None:
+        return [1, 2, 3, 4, 5, 6]
+    vdir = Path(video_dir)
+    if not vdir.is_dir():
+        return [1, 2, 3, 4, 5, 6]
+    comp = CorpusProject(vdir).step_completion()
+    for s in (1, 2, 3, 4, 5, 6):
+        if not comp.get(s, False):
+            return list(range(s, 7))
+    return []
 
 
 def _read_csv_dicts(path: Path) -> List[dict]:

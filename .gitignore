@@ -1,0 +1,9 @@
+data/
+.venv/
+.last_project.json
+.last_pipeline_dir.txt
+__pycache__/
+*.pyc
+dist/
+build/
+*.egg-info/

@@ -1,5 +1,6 @@
 # gui/pipeline_tab.py -- Steps 1-6 Runner (Download, Audio, Regions, Segment, SNR, Dual ASR + Dialect)
 import json
+import sys
 from pathlib import Path
 from typing import List, Optional
 from PySide6.QtWidgets import (
@@ -26,7 +27,12 @@ from PySide6.QtWidgets import (
 import env_manager
 from gui.theme import set_prop
 from gui.workers import SubprocessWorker
-from project_state import discover_videos
+from project_state import (
+    discover_videos,
+    find_existing_download,
+    next_pipeline_steps,
+    save_last_project,
+)
 from PySide6.QtCore import Qt, Signal
 
 
@@ -63,8 +69,8 @@ class PipelineTab(QWidget):
         root.setContentsMargins(4, 4, 4, 4)
         root.setSpacing(10)
 
-        # Video selection / URL Download
-        src_box = QGroupBox("Video Input (Step 1 Download or Existing Folder)")
+        # Video selection / URL Download / Local Import
+        src_box = QGroupBox("Video Input (URL Download, Local Video, or Existing Folder)")
         src_box.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
         src_lay = QGridLayout(src_box)
 
@@ -75,13 +81,19 @@ class PipelineTab(QWidget):
         self.txt_save_name = QLineEdit()
         self.txt_save_name.setPlaceholderText("Optional folder/video name...")
         self.txt_save_name.setMaximumWidth(200)
-        self.txt_save_name.setToolTip("Optional: save the downloaded video and its folder under this name immediately.")
+        self.txt_save_name.setToolTip("Optional: save the downloaded/imported video and its folder under this name immediately.")
         url_row.addWidget(self.txt_url, 1)
         url_row.addWidget(self.txt_save_name)
         src_lay.addLayout(url_row, 0, 1)
+        step1_row = QHBoxLayout()
         self.btn_download = QPushButton("Step 1: Download Only")
         self.btn_download.clicked.connect(lambda: self._run_steps([1]))
-        src_lay.addWidget(self.btn_download, 0, 2)
+        self.btn_import_local = QPushButton("Import Local Video...")
+        self.btn_import_local.setToolTip("Import a local video or audio file into a project folder.")
+        self.btn_import_local.clicked.connect(self._import_local_video)
+        step1_row.addWidget(self.btn_download)
+        step1_row.addWidget(self.btn_import_local)
+        src_lay.addLayout(step1_row, 0, 2)
 
         src_lay.addWidget(QLabel("Active Video Folder:"), 1, 0)
         self.cmb_video = QComboBox()
@@ -347,14 +359,24 @@ class PipelineTab(QWidget):
         set_prop(btn, "step_state", state)
 
     def update_step_indicators(self, project) -> None:
-        """Turn step buttons green for every step already completed on disk."""
+        """Turn step buttons green for every step already completed on disk and update Run Full Pipeline label."""
         if project is None:
             for s in self._step_buttons:
                 self._set_step_button_state(s, "")
+            self.btn_run_all.setText("Run Full Pipeline (Steps 1 -> 6)")
             return
         comp = project.step_completion()
         for s in self._step_buttons:
             self._set_step_button_state(s, "done" if comp.get(s) else "")
+        first_inc = next((s for s in (1, 2, 3, 4, 5, 6) if not comp.get(s)), None)
+        if first_inc is None:
+            self.btn_run_all.setText("✓ Pipeline Complete (Re-run Steps 2 -> 6)")
+        elif first_inc == 1:
+            self.btn_run_all.setText("Run Full Pipeline (Steps 1 -> 6)")
+        elif first_inc == 6:
+            self.btn_run_all.setText("Continue Pipeline (Step 6)")
+        else:
+            self.btn_run_all.setText(f"Continue Pipeline (Steps {first_inc} -> 6)")
 
     def _on_video_combo_changed(self, idx: int) -> None:
         vdir = self.cmb_video.itemData(idx)
@@ -374,7 +396,8 @@ class PipelineTab(QWidget):
 
     def _set_busy(self, busy: bool) -> None:
         for b in (
-            self.btn_download, self.btn_rename, self.btn_run_all, self.btn_run_2,
+            self.btn_download, self.btn_import_local, self.btn_rename,
+            self.btn_run_all, self.btn_run_2,
             self.btn_run_3, self.btn_run_4, self.btn_run_5, self.btn_run_6,
         ):
             b.setEnabled(not busy)
@@ -384,11 +407,103 @@ class PipelineTab(QWidget):
         if self._worker is not None:
             self._worker.cancel()
 
+    def _import_local_video(self) -> None:
+        chosen, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select Local Video or Audio File",
+            str(env_manager.get_app_root()),
+            "Video / Audio Files (*.mp4 *.mkv *.webm *.mov *.avi *.m4v *.flv *.ts *.wmv *.mpg *.mpeg *.3gp *.mp3 *.m4a *.wav *.flac *.ogg *.opus *.aac);;All Files (*)",
+        )
+        if not chosen:
+            return
+
+        py = env_manager.venv_python()
+        py_exe = str(py) if py.is_file() else sys.executable
+        sroot = env_manager.get_script_root()
+        data_root = env_manager.get_app_root() / "data"
+        marker = str(env_manager.get_app_root() / ".last_pipeline_dir.txt")
+        cfg = {
+            "src": chosen,
+            "out_root": str(data_root),
+            "custom_name": self.txt_save_name.text().strip(),
+            "marker": marker,
+        }
+        import_code = (
+            "import json, sys\n"
+            "from pathlib import Path\n"
+            f"sys.path.insert(0, {json.dumps(str(sroot))})\n"
+            f"cfg = json.loads({json.dumps(json.dumps(cfg))})\n"
+            "import project_state\n"
+            "print('__STEP_START__:1', flush=True)\n"
+            "print(f\"=== Importing Local Media: {cfg['src']} ===\", flush=True)\n"
+            "meta = project_state.import_local_video(cfg['src'], out_root=cfg['out_root'], custom_name=cfg.get('custom_name') or None)\n"
+            "vdir = Path(meta['out_dir'])\n"
+            "Path(cfg['marker']).write_text(str(vdir), encoding='utf-8')\n"
+            "print(f\"Saved local media: {meta['video_path']}\", flush=True)\n"
+            "print(f'__STEP_DONE__:1:{vdir}', flush=True)\n"
+        )
+        self.log_view.clear()
+        self._set_busy(True)
+        env = env_manager.build_pipeline_env()
+        self._worker = SubprocessWorker(
+            commands=[[py_exe, "-u", "-c", import_code]],
+            cwd=str(sroot),
+            env=env,
+            parent=self,
+        )
+        self._worker.log_line.connect(self._on_log_line)
+        self._worker.finished_ok.connect(lambda ok, msg: self._on_finished(ok, msg, marker, [1]))
+        self._worker.start()
+
     def _run_all_from_input(self) -> None:
-        if self.txt_url.text().strip():
+        data_root = env_manager.get_app_root() / "data"
+        url = self.txt_url.text().strip()
+        if url:
+            existing = find_existing_download(url, data_root)
+            if existing is not None:
+                edir = Path(existing["out_dir"])
+                save_last_project(edir, env_manager.get_app_root())
+                self.txt_url.clear()
+                self.refresh_videos(select_dir=str(edir))
+                self.project_selected.emit(str(edir))
+                rem = next_pipeline_steps(edir)
+                if not rem:
+                    ans = QMessageBox.question(
+                        self,
+                        "Pipeline Complete",
+                        f"All steps 1-6 are already complete for {edir.name}.\nRe-run Steps 2 -> 6 from scratch?",
+                        QMessageBox.Yes | QMessageBox.No,
+                    )
+                    if ans != QMessageBox.Yes:
+                        return
+                    self._run_steps([2, 3, 4, 5, 6])
+                else:
+                    self._run_steps(rem)
+                return
             self._run_steps([1, 2, 3, 4, 5, 6])
-        else:
+            return
+
+        vdir = self.cmb_video.currentData()
+        if not vdir:
+            QMessageBox.warning(
+                self,
+                "No Video Selected",
+                "Paste a video URL, import a local video, or select an existing video folder first.",
+            )
+            return
+        rem = next_pipeline_steps(Path(vdir))
+        if not rem:
+            ans = QMessageBox.question(
+                self,
+                "Pipeline Complete",
+                f"All steps 1-6 are already complete for {Path(vdir).name}.\nRe-run Steps 2 -> 6 from scratch?",
+                QMessageBox.Yes | QMessageBox.No,
+            )
+            if ans != QMessageBox.Yes:
+                return
             self._run_steps([2, 3, 4, 5, 6])
+            return
+        self._run_steps(rem)
 
     def _run_steps(self, steps: List[int]) -> None:
         py = env_manager.venv_python()
@@ -456,12 +571,13 @@ class PipelineTab(QWidget):
             f"cfg = json.loads({json.dumps(json.dumps(cfg))})\n"
             "vdir = Path(cfg['vdir']) if cfg['vdir'] else None\n"
             "if 1 in cfg['steps']:\n"
-            "    import download\n"
+            "    import download, project_state\n"
             "    print('__STEP_START__:1', flush=True)\n"
             "    print('=== STEP 1: Download ===', flush=True)\n"
             "    meta = download.download(cfg['url'], out_root=cfg['out_root'], custom_name=cfg.get('custom_name') or None)\n"
             "    vdir = Path(meta['out_dir'])\n"
             "    Path(cfg['marker']).write_text(str(vdir), encoding='utf-8')\n"
+            "    project_state.save_last_project(vdir, Path(cfg['out_root']).parent)\n"
             "    print(f'__STEP_DONE__:1:{vdir}', flush=True)\n"
             "else:\n"
             "    Path(cfg['marker']).write_text(str(vdir), encoding='utf-8')\n"
@@ -564,5 +680,6 @@ class PipelineTab(QWidget):
                 if btn.property("step_state") == "running":
                     self._set_step_button_state(s_num, "")
             if vdir and Path(vdir).is_dir():
+                save_last_project(Path(vdir), env_manager.get_app_root())
                 self.project_selected.emit(vdir)
             QMessageBox.warning(self, "Pipeline Error", msg)
