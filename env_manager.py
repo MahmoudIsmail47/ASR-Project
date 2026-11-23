@@ -10,11 +10,13 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
 CUDA_WHEEL_OPTIONS: List[Tuple[str, str]] = [
-    ("cu128", "CUDA 12.8 (Recommended)"),
-    ("cu126", "CUDA 12.6"),
-    ("cu129", "CUDA 12.9"),
+    ("cu132", "CUDA 13.2"),
     ("cu130", "CUDA 13.0"),
-    ("cu124", "CUDA 12.4 (Legacy)"),
+    ("cu129", "CUDA 12.9"),
+    ("cu128", "CUDA 12.8"),
+    ("cu126", "CUDA 12.6"),
+    ("cu124", "CUDA 12.4"),
+    ("cu118", "CUDA 11.8"),
 ]
 
 PANNS_LABELS_URLS: List[str] = [
@@ -118,6 +120,25 @@ def find_base_python() -> Optional[str]:
     return None
 
 
+def cuda_tuple_to_tag(ver: Tuple[int, int]) -> str:
+    """Format (major, minor) CUDA version as a PyTorch wheel tag, e.g. (13, 2) -> 'cu132'."""
+    return f"cu{int(ver[0])}{int(ver[1])}"
+
+
+def parse_cuda_tag(tag: str) -> Optional[Tuple[int, int]]:
+    """Parse 'cu132', 'cu128', '13.2', etc. into (major, minor) tuple."""
+    s = (tag or "").strip().lower()
+    if not s or s == "cpu":
+        return None
+    m = re.match(r"^cu(\d{2})(\d+)$", s)
+    if m:
+        return int(m.group(1)), int(m.group(2))
+    m = re.match(r"^(\d+)\.(\d+)$", s)
+    if m:
+        return int(m.group(1)), int(m.group(2))
+    return None
+
+
 def _detect_driver_cuda_version() -> Optional[Tuple[int, int]]:
     """Parse max supported CUDA version (major, minor) from `nvidia-smi` output."""
     try:
@@ -131,21 +152,108 @@ def _detect_driver_cuda_version() -> Optional[Tuple[int, int]]:
     return None
 
 
-def pick_recommended_cuda(driver_cuda: Optional[Tuple[int, int]]) -> str:
-    """Pick the best supported PyTorch CUDA wheel tag for the detected NVIDIA driver."""
-    if driver_cuda is None:
-        return "cu128"
-    if driver_cuda >= (12, 8):
-        return "cu128"
-    if driver_cuda >= (12, 6):
-        return "cu126"
-    if driver_cuda >= (12, 4):
-        return "cu124"
-    return "cu124"
+def _detect_toolkit_cuda_version() -> Optional[Tuple[int, int]]:
+    """Detect locally installed CUDA Toolkit version from CUDA_PATH / CUDA_HOME or nvcc."""
+    for env_key in ("CUDA_PATH", "CUDA_HOME"):
+        val = os.environ.get(env_key, "")
+        if val:
+            m = re.search(r"v(\d+)\.(\d+)", val)
+            if m:
+                return int(m.group(1)), int(m.group(2))
+    try:
+        res = subprocess.run(["nvcc", "--version"], capture_output=True, text=True, timeout=5)
+        if res.returncode == 0 and res.stdout:
+            m = re.search(r"release\s+(\d+)\.(\d+)", res.stdout)
+            if m:
+                return int(m.group(1)), int(m.group(2))
+    except Exception:
+        pass
+    return None
+
+
+def pick_recommended_cuda(
+    driver_cuda: Optional[Tuple[int, int]],
+    toolkit_cuda: Optional[Tuple[int, int]] = None,
+) -> str:
+    """Pick the best PyTorch CUDA wheel tag matching the machine's local toolkit/driver."""
+    known = [v for t, _ in CUDA_WHEEL_OPTIONS if (v := parse_cuda_tag(t)) is not None]
+    if toolkit_cuda is not None and (driver_cuda is None or toolkit_cuda <= driver_cuda):
+        return cuda_tuple_to_tag(toolkit_cuda)
+    if driver_cuda is not None:
+        drv_tag = cuda_tuple_to_tag(driver_cuda)
+        if any(t == drv_tag for t, _ in CUDA_WHEEL_OPTIONS) or (known and driver_cuda > max(known)):
+            return drv_tag
+        compat = [v for v in known if v <= driver_cuda]
+        return cuda_tuple_to_tag(max(compat)) if compat else "cu118"
+    return "cu128"
+
+
+def get_cuda_wheel_options(gpu: Optional[dict] = None) -> List[Tuple[str, str]]:
+    """Build dynamic CUDA wheel options including detected system/driver CUDA versions."""
+    opts: Dict[Tuple[int, int], str] = {}
+    for tag, label in CUDA_WHEEL_OPTIONS:
+        ver = parse_cuda_tag(tag)
+        if ver is not None:
+            opts[ver] = label
+
+    drv = parse_cuda_tag(str((gpu or {}).get("driver_cuda", "")))
+    tk = parse_cuda_tag(str((gpu or {}).get("toolkit_cuda", "")))
+    rec_tag = str((gpu or {}).get("recommended_cuda", "") or "")
+    rec_ver = parse_cuda_tag(rec_tag)
+    for ver in (drv, tk, rec_ver):
+        if ver is not None:
+            opts.setdefault(ver, f"CUDA {ver[0]}.{ver[1]}")
+
+    out: List[Tuple[str, str]] = []
+    for ver in sorted(opts.keys(), reverse=True):
+        tag = cuda_tuple_to_tag(ver)
+        base = opts[ver]
+        is_detected = ver == drv or ver == tk
+        if tag == rec_tag and is_detected:
+            label = f"{base} (Detected — Matches System)"
+        elif is_detected:
+            label = f"{base} (Detected)"
+        elif tag == rec_tag:
+            label = f"{base} (Recommended for Driver)"
+        else:
+            label = base
+        out.append((tag, label))
+    return out
+
+
+def build_cuda_fallback_chain(
+    preferred_tag: str,
+    driver_cuda: Optional[str] = None,
+) -> List[str]:
+    """Return ordered CUDA wheel tags starting at preferred_tag, falling back to <= ceiling versions."""
+    p_ver = parse_cuda_tag(preferred_tag)
+    pref_clean = cuda_tuple_to_tag(p_ver) if p_ver is not None else ((preferred_tag or "cu128").strip().lower())
+    if pref_clean == "cpu":
+        return ["cpu"]
+
+    d_ver = parse_cuda_tag(driver_cuda or "")
+    ceiling = p_ver
+    if d_ver is not None and (ceiling is None or d_ver < ceiling):
+        ceiling = d_ver
+
+    known_vers = sorted(
+        (v for t, _ in CUDA_WHEEL_OPTIONS if (v := parse_cuda_tag(t)) is not None),
+        reverse=True,
+    )
+    chain: List[str] = [pref_clean]
+    for ver in known_vers:
+        tag = cuda_tuple_to_tag(ver)
+        if tag in chain:
+            continue
+        if ceiling is None or ver <= ceiling:
+            chain.append(tag)
+    return chain
 
 
 def detect_gpu() -> dict:
-    """Dynamically query nvidia-smi for available GPU name(s), VRAM, and recommended PyTorch wheel tag."""
+    """Dynamically query nvidia-smi and local CUDA toolkit for GPU name, VRAM, and wheel tag."""
+    tk_cuda = _detect_toolkit_cuda_version()
+    tk_str = f"{tk_cuda[0]}.{tk_cuda[1]}" if tk_cuda else ""
     try:
         res = subprocess.run(
             ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader"],
@@ -176,7 +284,8 @@ def detect_gpu() -> dict:
                     "vram_mb": best["vram_mb"],
                     "gpus": gpus,
                     "driver_cuda": f"{drv_cuda[0]}.{drv_cuda[1]}" if drv_cuda else "",
-                    "recommended_cuda": pick_recommended_cuda(drv_cuda),
+                    "toolkit_cuda": tk_str,
+                    "recommended_cuda": pick_recommended_cuda(drv_cuda, tk_cuda),
                 }
     except Exception:
         pass
@@ -186,6 +295,7 @@ def detect_gpu() -> dict:
         "vram_mb": 0,
         "gpus": [],
         "driver_cuda": "",
+        "toolkit_cuda": tk_str,
         "recommended_cuda": "cpu",
     }
 
@@ -450,27 +560,65 @@ def build_install_command(
     return [str(py), "-m", "pip", "install", *DEPENDENCY_GROUPS[group_key]["packages"]]
 
 
+def build_pytorch_smart_install_command(
+    venv_dir: Optional[Path] = None,
+    cuda_tag: str = "cu128",
+    driver_cuda: str = "",
+) -> List[str]:
+    """Install PyTorch trying the preferred CUDA wheel index first and falling back automatically."""
+    if cuda_tag == "cpu":
+        return build_install_command("pytorch", venv_dir=venv_dir, cuda_tag="cpu")
+    py = venv_python(venv_dir)
+    tags = build_cuda_fallback_chain(cuda_tag, driver_cuda=driver_cuda)
+    pkgs = DEPENDENCY_GROUPS["pytorch"]["packages"]
+    script = (
+        "import subprocess, sys\n"
+        f"tags = {json.dumps(tags)}\n"
+        f"pkgs = {json.dumps(pkgs)}\n"
+        "for tag in tags:\n"
+        "    idx = f'https://download.pytorch.org/whl/{tag}'\n"
+        "    print(f'Trying PyTorch CUDA index: {idx} ...', flush=True)\n"
+        "    res = subprocess.run([sys.executable, '-m', 'pip', 'install', '--no-cache-dir', '--index-url', idx, *pkgs])\n"
+        "    if res.returncode == 0:\n"
+        "        try:\n"
+        "            import torch\n"
+        "            print(f'Installed torch {torch.__version__} (CUDA available: {torch.cuda.is_available()})', flush=True)\n"
+        "        except Exception as exc:\n"
+        "            print(f'Installed from {tag} (check note: {exc})', flush=True)\n"
+        "        sys.exit(0)\n"
+        "    print(f'No compatible torch+torchaudio wheels on {tag}, trying next compatible CUDA wheel...', flush=True)\n"
+        "sys.exit(1)\n"
+    )
+    return [str(py), "-u", "-c", script]
+
+
 def build_install_commands(
     group_key: str,
     venv_dir: Optional[Path] = None,
     cuda_tag: str = "cu128",
     force_reinstall: bool = False,
+    driver_cuda: str = "",
 ) -> List[List[str]]:
     """Return ordered pip command(s) for a group; uninstalls mismatched torch/torchaudio first when switching."""
     py = venv_python(venv_dir)
-    if group_key == "pytorch" and force_reinstall:
-        return [
-            [str(py), "-m", "pip", "uninstall", "-y", "torch", "torchaudio"],
-            build_install_command("pytorch", venv_dir=venv_dir, cuda_tag=cuda_tag),
-        ]
+    if group_key == "pytorch":
+        inst = build_pytorch_smart_install_command(
+            venv_dir=venv_dir,
+            cuda_tag=cuda_tag,
+            driver_cuda=driver_cuda,
+        )
+        if force_reinstall:
+            return [[str(py), "-m", "pip", "uninstall", "-y", "torch", "torchaudio"], inst]
+        return [inst]
     return [build_install_command(group_key, venv_dir=venv_dir, cuda_tag=cuda_tag)]
 
 
 def create_venv(
     venv_dir: Optional[Path] = None,
     log_cb: Optional[Callable[[str], None]] = None,
+    system_site_packages: bool = False,
 ) -> Path:
-    """Create the app-local .venv and upgrade pip."""
+    """Create the app-local .venv (optionally inheriting global/conda packages) and upgrade pip."""
     vd = Path(venv_dir) if venv_dir else get_venv_dir()
     base_py = find_base_python()
     if not base_py:
@@ -481,7 +629,11 @@ def create_venv(
             log_cb(msg)
 
     _log(f"Creating virtual environment at {vd} using {base_py}...")
-    subprocess.run([base_py, "-m", "venv", str(vd)], check=True)
+    venv_cmd = [base_py, "-m", "venv"]
+    if system_site_packages:
+        venv_cmd.append("--system-site-packages")
+    venv_cmd.append(str(vd))
+    subprocess.run(venv_cmd, check=True)
     py = venv_python(vd)
     _log("Upgrading pip, setuptools, and wheel inside .venv...")
     subprocess.run([str(py), "-m", "pip", "install", "--upgrade", "pip", "setuptools", "wheel"], check=True)
@@ -604,13 +756,16 @@ def check_environment(
                     torch_version = str(parsed.get("torch_ver", "") or "")
                     torch_cuda_version = str(parsed.get("cuda_ver", "") or "")
                     if not gpu.get("has_nvidia") and torch_cuda_ready and parsed.get("gpu_name"):
+                        drv_ver = parse_cuda_tag(torch_cuda_version)
+                        tk_ver = parse_cuda_tag(str(gpu.get("toolkit_cuda", "")))
                         gpu = {
                             "has_nvidia": True,
                             "name": str(parsed["gpu_name"]),
                             "vram_mb": int(parsed.get("gpu_vram") or 0),
                             "gpus": [{"name": str(parsed["gpu_name"]), "vram_mb": int(parsed.get("gpu_vram") or 0)}],
-                            "driver_cuda": "",
-                            "recommended_cuda": "cu128",
+                            "driver_cuda": torch_cuda_version,
+                            "toolkit_cuda": str(gpu.get("toolkit_cuda", "")),
+                            "recommended_cuda": pick_recommended_cuda(drv_ver, tk_ver),
                         }
                     for gk, miss in parsed.get("missing", {}).items():
                         if gk in groups_status:

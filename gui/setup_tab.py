@@ -4,6 +4,7 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QButtonGroup,
+    QCheckBox,
     QComboBox,
     QFrame,
     QGroupBox,
@@ -128,13 +129,16 @@ class SetupTab(QWidget):
 
         sys_lay.addLayout(cards_row)
 
-        # Compute Device Selector + CUDA PyTorch Downloader
+        # Compute Device Selector + CUDA PyTorch Downloader + System Package Reuse
         mode_card = QFrame()
         set_prop(mode_card, "subcard", "true")
-        mode_card.setMinimumHeight(46)
+        mode_card.setMinimumHeight(74)
         mode_card.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
-        mode_lay = QHBoxLayout(mode_card)
-        mode_lay.setContentsMargins(10, 7, 10, 7)
+        mode_col = QVBoxLayout(mode_card)
+        mode_col.setContentsMargins(10, 7, 10, 7)
+        mode_col.setSpacing(6)
+
+        mode_lay = QHBoxLayout()
         mode_lay.addWidget(QLabel("<b>Compute Mode:</b>"))
 
         self.rb_gpu = QRadioButton("GPU (CUDA)")
@@ -150,8 +154,15 @@ class SetupTab(QWidget):
         self.lbl_cuda_wheel = QLabel("CUDA Wheel:")
         set_prop(self.lbl_cuda_wheel, "muted", "true")
         self.cmb_cuda = QComboBox()
-        self.cmb_cuda.setMinimumWidth(190)
-        for tag, label in env_manager.CUDA_WHEEL_OPTIONS:
+        self.cmb_cuda.setEditable(True)
+        self.cmb_cuda.setInsertPolicy(QComboBox.NoInsert)
+        self.cmb_cuda.setMinimumWidth(260)
+        self.cmb_cuda.setToolTip(
+            "Auto-matched to your existing NVIDIA driver/CUDA. You can also pick or type "
+            "any PyTorch tag (e.g. cu132, cu130, cu128); falls back automatically if a "
+            "wheel index is unavailable."
+        )
+        for tag, label in env_manager.get_cuda_wheel_options():
             self.cmb_cuda.addItem(label, tag)
         self.btn_install_torch = QPushButton("Download / Switch PyTorch")
         self.btn_install_torch.setMinimumWidth(175)
@@ -161,6 +172,23 @@ class SetupTab(QWidget):
         mode_lay.addWidget(self.cmb_cuda)
         mode_lay.addWidget(self.btn_install_torch)
         mode_lay.addStretch(1)
+        mode_col.addLayout(mode_lay)
+
+        sys_pkg_row = QHBoxLayout()
+        self.chk_sys_pkgs = QCheckBox("Reuse system Python packages")
+        self.chk_sys_pkgs.setChecked(False)
+        self.chk_sys_pkgs.setToolTip(
+            "Creates .venv with --system-site-packages so already-installed global/conda "
+            "packages (like CUDA PyTorch) are reused without re-downloading."
+        )
+        sys_pkg_hint = QLabel(
+            "(Optional: lets .venv reuse existing global/conda packages such as CUDA PyTorch)"
+        )
+        set_prop(sys_pkg_hint, "muted", "true")
+        sys_pkg_row.addWidget(self.chk_sys_pkgs)
+        sys_pkg_row.addWidget(sys_pkg_hint)
+        sys_pkg_row.addStretch(1)
+        mode_col.addLayout(sys_pkg_row)
         sys_lay.addWidget(mode_card)
 
         # VRAM Check Banner
@@ -256,7 +284,16 @@ class SetupTab(QWidget):
 
     def selected_cuda_tag(self) -> str:
         if self.rb_gpu.isChecked():
-            return str(self.cmb_cuda.currentData() or "cu128")
+            txt = self.cmb_cuda.currentText().strip()
+            idx = self.cmb_cuda.findText(txt)
+            if idx >= 0 and self.cmb_cuda.itemData(idx):
+                return str(self.cmb_cuda.itemData(idx))
+            parsed = env_manager.parse_cuda_tag(txt)
+            if parsed is not None:
+                return env_manager.cuda_tuple_to_tag(parsed)
+            if txt.lower().startswith("cu"):
+                return txt.lower()
+            return str(self.cmb_cuda.currentData() or "cu132")
         return "cpu"
 
     def _on_compute_mode_toggled(self) -> None:
@@ -292,6 +329,7 @@ class SetupTab(QWidget):
             self.rb_gpu,
             self.rb_cpu,
             self.cmb_cuda,
+            self.chk_sys_pkgs,
         ):
             b.setEnabled(not busy)
         self.btn_cancel.setEnabled(busy)
@@ -324,9 +362,27 @@ class SetupTab(QWidget):
         self.lbl_cuda_badge.setText(cuda_badge)
         self.lbl_cuda_badge.setStyleSheet(f"font-weight:700;color:{cuda_col};")
         vram_txt = f"{gpu['vram_mb']} MB VRAM" if gpu["vram_mb"] > 0 else "CPU"
-        drv_cuda = gpu.get("driver_cuda", "")
-        drv_suffix = f" | Driver CUDA {drv_cuda}" if drv_cuda else ""
-        self.lbl_gpu_detail.setText(f"{gpu['name']} ({vram_txt}{drv_suffix})")
+        cuda_parts = []
+        if gpu.get("driver_cuda"):
+            cuda_parts.append(f"Driver CUDA {gpu['driver_cuda']}")
+        if gpu.get("toolkit_cuda"):
+            cuda_parts.append(f"Toolkit CUDA {gpu['toolkit_cuda']}")
+        cuda_suffix = (" | " + " | ".join(cuda_parts)) if cuda_parts else ""
+        self.lbl_gpu_detail.setText(f"{gpu['name']} ({vram_txt}{cuda_suffix})")
+
+        prev_tag = self.selected_cuda_tag() if self._mode_initialized else ""
+        self.cmb_cuda.blockSignals(True)
+        self.cmb_cuda.clear()
+        for tag, label in env_manager.get_cuda_wheel_options(gpu):
+            self.cmb_cuda.addItem(label, tag)
+        target_tag = gpu.get("recommended_cuda", "") if not self._mode_initialized else prev_tag
+        if target_tag and target_tag != "cpu":
+            c_idx = self.cmb_cuda.findData(target_tag)
+            if c_idx >= 0:
+                self.cmb_cuda.setCurrentIndex(c_idx)
+            else:
+                self.cmb_cuda.setCurrentText(target_tag)
+        self.cmb_cuda.blockSignals(False)
 
         ff = info["ffmpeg"]
         ff_ok = bool(ff["found"])
@@ -338,11 +394,6 @@ class SetupTab(QWidget):
 
         if not self._mode_initialized:
             self._mode_initialized = True
-            rec_cuda = gpu.get("recommended_cuda", "")
-            if rec_cuda and rec_cuda != "cpu":
-                c_idx = self.cmb_cuda.findData(rec_cuda)
-                if c_idx >= 0:
-                    self.cmb_cuda.setCurrentIndex(c_idx)
             self.rb_gpu.blockSignals(True)
             self.rb_cpu.blockSignals(True)
             self.rb_gpu.setChecked(bool(gpu["has_nvidia"]))
@@ -446,8 +497,12 @@ class SetupTab(QWidget):
             return
         vd = env_manager.get_venv_dir()
         py = env_manager.venv_python(vd)
+        venv_cmd = [base_py, "-m", "venv"]
+        if self.chk_sys_pkgs.isChecked():
+            venv_cmd.append("--system-site-packages")
+        venv_cmd.append(str(vd))
         cmds = [
-            [base_py, "-m", "venv", str(vd)],
+            venv_cmd,
             [str(py), "-m", "pip", "install", "--upgrade", "pip", "setuptools", "wheel"],
         ]
         self._run_commands(cmds)
@@ -457,10 +512,12 @@ class SetupTab(QWidget):
             QMessageBox.information(self, "Create .venv First", "Click '1. Create / Repair .venv' first.")
             return
         cuda_tag = self.selected_cuda_tag()
+        drv_cuda = self._env_info.get("gpu", {}).get("driver_cuda", "")
         cmds = env_manager.build_install_commands(
             group_key,
             cuda_tag=cuda_tag,
             force_reinstall=(group_key == "pytorch"),
+            driver_cuda=drv_cuda,
         )
         hook = env_manager.ensure_ffmpeg_shim if group_key == "core" else None
         self._run_commands(cmds, post_hook=hook)
@@ -474,10 +531,15 @@ class SetupTab(QWidget):
             if not base_py:
                 QMessageBox.critical(self, "Missing Python", "No system Python 3 found to create .venv.")
                 return
-            cmds.append([base_py, "-m", "venv", str(vd)])
+            venv_cmd = [base_py, "-m", "venv"]
+            if self.chk_sys_pkgs.isChecked():
+                venv_cmd.append("--system-site-packages")
+            venv_cmd.append(str(vd))
+            cmds.append(venv_cmd)
             cmds.append([str(py), "-m", "pip", "install", "--upgrade", "pip", "setuptools", "wheel"])
 
         cuda_tag = self.selected_cuda_tag()
+        drv_cuda = self._env_info.get("gpu", {}).get("driver_cuda", "")
         groups = self._env_info.get("groups", {})
         need_cuda_swap = (
             self.selected_device() == "cuda"
@@ -492,6 +554,7 @@ class SetupTab(QWidget):
                             gk,
                             cuda_tag=cuda_tag,
                             force_reinstall=need_cuda_swap or groups.get(gk, {}).get("ready", False),
+                            driver_cuda=drv_cuda,
                         )
                     )
             elif not py.is_file() or not groups.get(gk, {}).get("ready", False):
