@@ -18,6 +18,8 @@ class SpectrogramCanvas(QWidget):
     border_moved = Signal(int, int, float)  # (left_region_id, right_region_id, new_boundary_s)
     region_selected = Signal(int)
     time_clicked = Signal(float)
+    wheel_pan = Signal(float)
+    wheel_zoom = Signal(float)
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -148,6 +150,17 @@ class SpectrogramCanvas(QWidget):
             self.border_moved.emit(lid, rid, new_t)
             self.update()
 
+    def wheelEvent(self, event) -> None:
+        dy = event.angleDelta().y() or event.angleDelta().x()
+        if dy == 0:
+            return
+        steps = dy / 120.0
+        if event.modifiers() & Qt.ControlModifier:
+            self.wheel_zoom.emit(0.8 if steps > 0 else 1.25)
+        else:
+            self.wheel_pan.emit(-0.15 * steps)
+        event.accept()
+
     def paintEvent(self, event) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
@@ -201,6 +214,8 @@ class SpectrogramCanvas(QWidget):
         p.drawText(QRectF(2, prob_rect.top(), self._pad_l - 6, 14), Qt.AlignRight, "1.0")
         p.drawText(QRectF(2, prob_rect.bottom() - 14, self._pad_l - 6, 14), Qt.AlignRight, "P")
 
+        p.save()
+        p.setClipRect(prob_rect)
         for series, color, style in (
             (self.sp, QColor("#3B82F6"), Qt.SolidLine),
             (self.mu, QColor("#F97316"), Qt.SolidLine),
@@ -210,11 +225,13 @@ class SpectrogramCanvas(QWidget):
                 poly = QPolygonF()
                 ns = len(series)
                 for i, v in enumerate(series):
-                    px = prob_rect.left() + (i / (ns - 1)) * prob_rect.width()
+                    pt = self._pixmap_t0 + (i / (ns - 1)) * self._pixmap_span
+                    px = self._t_to_x(pt, rect)
                     py = prob_rect.bottom() - max(0.0, min(1.0, v)) * prob_rect.height()
                     poly.append(QPointF(px, py))
                 p.setPen(QPen(color, 1.5, style))
                 p.drawPolyline(poly)
+        p.restore()
 
         # Legend in probability box
         p.setFont(QFont("SansSerif", 7))

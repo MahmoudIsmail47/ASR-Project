@@ -442,12 +442,16 @@ class ReviewTab(QWidget):
             if it["item_id"] == self._current_id:
                 sel_row = i
             flags = []
+            flag_tips = []
             if it["needs_check"]:
                 flags.append("FORCED")
+                flag_tips.append("FORCED: Segment edge was placed without a natural speech pause (check boundary)")
             if it["snr_disagree"]:
                 flags.append("SNR!")
+                flag_tips.append("SNR!: Energy, WADA, and SQUIM SNR estimates disagreed (>10 dB or clean vs noisy)")
             if it.get("edited_by"):
                 flags.append("EDITED")
+                flag_tips.append(f"EDITED: Manually edited by {it['edited_by']}")
 
             snr_txt = f"{it['snr_combined_db']} ({it['snr_label']})" if it.get("snr_combined_db", "") != "" else it.get("snr_label", "-")
             vals = [
@@ -465,6 +469,8 @@ class ReviewTab(QWidget):
                 cell = QTableWidgetItem(txt)
                 if col_i == 0:
                     cell.setToolTip(it["item_id"])
+                elif col_i == 8 and flag_tips:
+                    cell.setToolTip("\n".join(flag_tips))
                 if col_i == 6:
                     if txt == "accepted":
                         cell.setForeground(QColor("#4ADE80"))

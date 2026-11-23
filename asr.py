@@ -397,6 +397,131 @@ class CohereTranscribeBackend(BaseASRBackend):
         return self.processor.batch_decode(outputs, skip_special_tokens=True)[0].strip()
 
 
+def _remap_qwen3_thinker_state_dict(raw_sd: dict) -> dict:
+    """Remap thinker-prefixed Qwen3-ASR weights to native transformers Qwen3ASR keys."""
+    remapped = {}
+    for k, v in raw_sd.items():
+        if k.startswith("thinker.audio_tower.proj1."):
+            nk = "model.multi_modal_projector.linear_1." + k[len("thinker.audio_tower.proj1."):]
+        elif k.startswith("thinker.audio_tower.proj2."):
+            nk = "model.multi_modal_projector.linear_2." + k[len("thinker.audio_tower.proj2."):]
+        elif k.startswith("thinker.audio_tower."):
+            nk = "model.audio_tower." + k[len("thinker.audio_tower."):]
+        elif k.startswith("thinker.model."):
+            nk = "model.language_model." + k[len("thinker.model."):]
+        elif k.startswith("thinker.lm_head."):
+            nk = "lm_head." + k[len("thinker.lm_head."):]
+        elif k.startswith("thinker."):
+            nk = k[len("thinker."):]
+        else:
+            nk = k
+        remapped[nk] = v
+    if "lm_head.weight" not in remapped and "model.language_model.embed_tokens.weight" in remapped:
+        remapped["lm_head.weight"] = remapped["model.language_model.embed_tokens.weight"]
+    return remapped
+
+
+def _build_qwen3_config_from_thinker(raw_cfg: dict, config_cls):
+    """Build Qwen3ASRConfig from nested thinker_config matching installed transformers field names."""
+    tc = dict(raw_cfg.get("thinker_config") or {})
+    ac = dict(tc.get("audio_config") or {})
+    tx = dict(tc.get("text_config") or {})
+
+    try:
+        probe_cfg = config_cls()
+        probe_ac = getattr(probe_cfg, "audio_config", None)
+    except Exception:
+        probe_ac = None
+
+    if probe_ac is not None:
+        for k_a, k_b in (
+            ("encoder_layers", "num_hidden_layers"),
+            ("d_model", "hidden_size"),
+            ("encoder_ffn_dim", "intermediate_size"),
+            ("encoder_attention_heads", "num_attention_heads"),
+        ):
+            if hasattr(probe_ac, k_a) and k_a not in ac and k_b in ac:
+                ac[k_a] = ac[k_b]
+            if hasattr(probe_ac, k_b) and k_b not in ac and k_a in ac:
+                ac[k_b] = ac[k_a]
+
+    top_kw = {"audio_config": ac, "text_config": tx}
+    for k, v in tc.items():
+        if k not in ("audio_config", "text_config", "model_type", "architectures"):
+            top_kw[k] = v
+    for k in (
+        "audio_token_id", "audio_start_token_id", "audio_end_token_id",
+        "pad_token_id", "eos_token_id", "bos_token_id", "tie_word_embeddings",
+    ):
+        if k in raw_cfg and k not in top_kw:
+            top_kw[k] = raw_cfg[k]
+    return config_cls(**top_kw)
+
+
+def _load_qwen3_thinker_model(local_dir: Path, dtype, device: str):
+    """Load thinker-formatted Qwen3-ASR checkpoints cleanly into native transformers."""
+    from transformers import GenerationConfig, Qwen3ASRConfig, Qwen3ASRForConditionalGeneration
+
+    raw_cfg = json.loads((local_dir / "config.json").read_text(encoding="utf-8"))
+    cfg = _build_qwen3_config_from_thinker(raw_cfg, Qwen3ASRConfig)
+
+    raw_sd = {}
+    st_shards = sorted(local_dir.glob("*.safetensors"))
+    if st_shards:
+        from safetensors.torch import load_file
+
+        for sf_path in st_shards:
+            raw_sd.update(load_file(str(sf_path), device="cpu"))
+    else:
+        bin_shards = sorted(local_dir.glob("pytorch_model*.bin"))
+        if not bin_shards:
+            raise FileNotFoundError(f"No .safetensors or .bin weight shards found in {local_dir}")
+        for bp in bin_shards:
+            raw_sd.update(torch.load(str(bp), map_location="cpu", weights_only=True))
+
+    remapped = _remap_qwen3_thinker_state_dict(raw_sd)
+    if not remapped:
+        raise RuntimeError(f"Empty checkpoint weights loaded from {local_dir}")
+
+    model = Qwen3ASRForConditionalGeneration(cfg)
+    load_res = model.load_state_dict(remapped, strict=False)
+    missing = [k for k in getattr(load_res, "missing_keys", []) if k != "lm_head.weight"]
+    if len(missing) > max(4, int(0.1 * len(remapped))):
+        raise RuntimeError(
+            f"Thinker-to-Qwen3ASR weight mapping incomplete ({len(missing)} missing keys, sample: {missing[:5]})"
+        )
+    if hasattr(model, "tie_weights"):
+        model.tie_weights()
+    gen_cfg_path = local_dir / "generation_config.json"
+    if gen_cfg_path.is_file():
+        model.generation_config = GenerationConfig.from_pretrained(str(local_dir))
+    return model.to(device=device, dtype=dtype)
+
+
+def _prepare_qwen3_inputs(processor, audio_arr: np.ndarray, wav_path: Path, language: str) -> dict:
+    """Prepare Qwen3-ASR inputs with automatic fallback when apply_chat_template rejects continue_final_message."""
+    if hasattr(processor, "apply_transcription_request"):
+        try:
+            return processor.apply_transcription_request(audio=str(wav_path), language=language)
+        except ValueError as exc:
+            if "continue_final_message" not in str(exc) and "chat template" not in str(exc).lower():
+                raise
+
+    audio_tok = str(getattr(processor, "audio_token", "<|audio_pad|>") or "<|audio_pad|>")
+    prompt = (
+        "<|im_start|>system\n<|im_end|>\n"
+        f"<|im_start|>user\n<|audio_start|>{audio_tok}<|audio_end|><|im_end|>\n"
+        f"<|im_start|>assistant\nlanguage {language}<asr_text>"
+    )
+    try:
+        return processor(text=[prompt], audio=[audio_arr], sampling_rate=SR, return_tensors="pt")
+    except TypeError:
+        try:
+            return processor(text=[prompt], audios=[audio_arr], sampling_rate=SR, return_tensors="pt")
+        except TypeError:
+            return processor(audio_arr, sampling_rate=SR, return_tensors="pt")
+
+
 class QwenAsrBackend(BaseASRBackend):
     """Audar-ASR / Qwen3-ASR backend via native transformers>=5.13.0 or fallback pipeline."""
 
@@ -420,16 +545,39 @@ class QwenAsrBackend(BaseASRBackend):
         try:
             from transformers import AutoProcessor, Qwen3ASRForConditionalGeneration
 
-            load_kw = {
-                "torch_dtype": dtype,
-                "device_map": "auto" if self.device == "cuda" else None,
-            }
-            if load_in_4bit and self.device == "cuda":
-                load_kw["quantization_config"] = _make_bnb_4bit_config(dtype)
-            self.processor = AutoProcessor.from_pretrained(model_id)
-            self.model = Qwen3ASRForConditionalGeneration.from_pretrained(model_id, **load_kw)
-            if self.device != "cuda" and not load_in_4bit:
-                self.model.to(self.device)
+            local_dir: Optional[Path] = Path(model_id) if Path(model_id).is_dir() else None
+            if local_dir is None:
+                try:
+                    from huggingface_hub import snapshot_download
+
+                    snap = snapshot_download(model_id)
+                    if snap and Path(snap).is_dir():
+                        local_dir = Path(snap)
+                except Exception:
+                    local_dir = None
+
+            is_thinker_ckpt = False
+            if local_dir is not None and (local_dir / "config.json").is_file():
+                try:
+                    raw_cfg = json.loads((local_dir / "config.json").read_text(encoding="utf-8"))
+                    is_thinker_ckpt = ("thinker_config" in raw_cfg) and ("audio_config" not in raw_cfg)
+                except Exception:
+                    is_thinker_ckpt = False
+
+            if is_thinker_ckpt and local_dir is not None:
+                self.processor = AutoProcessor.from_pretrained(str(local_dir))
+                self.model = _load_qwen3_thinker_model(local_dir, dtype=dtype, device=self.device)
+            else:
+                load_kw = {
+                    "torch_dtype": dtype,
+                    "device_map": "auto" if self.device == "cuda" else None,
+                }
+                if load_in_4bit and self.device == "cuda":
+                    load_kw["quantization_config"] = _make_bnb_4bit_config(dtype)
+                self.processor = AutoProcessor.from_pretrained(model_id)
+                self.model = Qwen3ASRForConditionalGeneration.from_pretrained(model_id, **load_kw)
+                if self.device != "cuda" and not load_in_4bit:
+                    self.model.to(self.device)
             if self.device == "cuda" and dtype == getattr(torch, "float16", None):
                 _align_model_dtype_for_cuda(self.model, dtype)
             self.model.eval()
@@ -474,17 +622,7 @@ class QwenAsrBackend(BaseASRBackend):
                 if len(audio_arr) < 800 or float(np.abs(audio_arr).max()) < 1e-7:
                     out.append("")
                     continue
-                if hasattr(self.processor, "apply_transcription_request"):
-                    inputs = self.processor.apply_transcription_request(
-                        audio=str(p),
-                        language=self.language,
-                    )
-                else:
-                    inputs = self.processor(
-                        audio_arr,
-                        sampling_rate=SR,
-                        return_tensors="pt",
-                    )
+                inputs = _prepare_qwen3_inputs(self.processor, audio_arr, p, self.language)
                 moved = {}
                 for k, v in inputs.items():
                     if hasattr(v, "to"):
@@ -506,7 +644,10 @@ class QwenAsrBackend(BaseASRBackend):
                 except TypeError:
                     decoded = self.processor.batch_decode(gen_ids, skip_special_tokens=True)
                 txt = decoded[0] if isinstance(decoded, (list, tuple)) and decoded else ("" if isinstance(decoded, (list, tuple)) else decoded)
-                out.append(str(txt).strip())
+                txt_str = str(txt).strip()
+                if "<asr_text>" in txt_str:
+                    txt_str = txt_str.split("<asr_text>")[-1].strip()
+                out.append(txt_str)
             return out
         if self.mode == "qwen_asr":
             results = self.model.transcribe(

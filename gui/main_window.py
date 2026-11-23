@@ -268,10 +268,6 @@ class MainWindow(QMainWindow):
             self.review_tab.refresh_from_project()
             self._sync_dirty_badge()
             self._sync_history_buttons()
-        if any(s in steps for s in (4, 5, 6)):
-            self.tabs.setCurrentWidget(self.review_tab)
-        elif 3 in steps:
-            self.tabs.setCurrentWidget(self.regions_tab)
 
     def _on_project_modified_from_regions(self) -> None:
         if self.project:
@@ -389,6 +385,7 @@ class MainWindow(QMainWindow):
                 return
             if ans == QMessageBox.Yes:
                 self.project.save()
+        self.regions_tab.shutdown_renderer()
         event.accept()
 
 

@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
 import env_manager
 from gui.spectrogram_widget import SpectrogramCanvas
 from gui.theme import set_prop
-from gui.workers import SpectrogramWorker, SubprocessWorker
+from gui.workers import SpectrogramWorker, SubprocessWorker, shutdown_spectrogram_servers
 from project_state import CorpusProject, REGION_LABELS
 
 
@@ -49,10 +49,11 @@ class RegionsTab(QWidget):
         self._cursor_timer.setInterval(80)
         self._cursor_timer.timeout.connect(self._update_play_cursor)
         self._play_offset_s = 0.0
+        self._spec_buf_idx = 0
         self._pending_render = False
         self._scroll_timer = QTimer(self)
         self._scroll_timer.setSingleShot(True)
-        self._scroll_timer.setInterval(160)
+        self._scroll_timer.setInterval(45)
         self._scroll_timer.timeout.connect(self.render_window)
 
         self._build_ui()
@@ -125,6 +126,8 @@ class RegionsTab(QWidget):
         self.canvas.border_moved.connect(self._on_border_dragged)
         self.canvas.region_selected.connect(self._select_region_by_id)
         self.canvas.time_clicked.connect(lambda t: self.spn_split.setValue(t))
+        self.canvas.wheel_pan.connect(self._pan)
+        self.canvas.wheel_zoom.connect(self._zoom)
         sc_lay.addWidget(self.canvas)
 
         tbar_row = QHBoxLayout()
@@ -333,13 +336,17 @@ class RegionsTab(QWidget):
         t0 = self.spn_t0.value()
         span = self.spn_span.value()
         self._sync_timeline_bar()
-        out_png = self.project.tmp_dir / "spec_window.png"
+        out_png = self.project.tmp_dir / f"spec_window_{self._spec_buf_idx}.png"
+        self._spec_buf_idx = 1 - self._spec_buf_idx
         py = env_manager.venv_python()
         self._spec_worker = SpectrogramWorker(
             self.project.wav_path, t0, span, out_png, venv_py=py if py.is_file() else None, parent=self
         )
         self._spec_worker.ready.connect(self._on_spec_ready)
         self._spec_worker.start()
+
+    def shutdown_renderer(self) -> None:
+        shutdown_spectrogram_servers()
 
     def _on_spec_ready(self, payload: dict) -> None:
         if not self.project:

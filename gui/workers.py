@@ -3,6 +3,7 @@ import json
 import os
 import struct
 import subprocess
+import threading
 import wave
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -84,45 +85,179 @@ class SubprocessWorker(QThread):
             self.finished_ok.emit(False, f"Error: {exc}")
 
 
-_SPEC_HELPER_CODE = r"""
+_SPEC_SERVER_CODE = r"""
 import json, sys
 from pathlib import Path
 import numpy as np
+import soundfile as sf
 import librosa
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-wav_p = Path(sys.argv[1])
-t0 = float(sys.argv[2])
-span = float(sys.argv[3])
-out_png = Path(sys.argv[4])
+_score_cache = {}
 
-y, sr = librosa.load(str(wav_p), sr=16000, offset=t0, duration=span)
-if len(y) > 0:
-    S = librosa.power_to_db(
-        librosa.feature.melspectrogram(y=y, sr=sr, n_fft=1024, hop_length=160, n_mels=80, fmax=8000),
-        ref=np.max,
-    )
-    S_norm = np.clip((S + 80.0) / 80.0, 0.0, 1.0)[::-1]
-    plt.imsave(str(out_png), S_norm, cmap="magma", vmin=0.0, vmax=1.0)
-
-sp_vals, mu_vals, sg_vals = [], [], []
-scores_p = wav_p.with_name(wav_p.stem + "_scores.npz")
-if scores_p.is_file():
+def _load_scores(scores_p: Path):
+    if not scores_p.is_file():
+        return None
+    mtime = scores_p.stat().st_mtime
+    key = str(scores_p)
+    cached = _score_cache.get(key)
+    if cached is not None and cached[0] == mtime:
+        return cached[1]
     d = np.load(scores_p)
-    i0, i1 = int(round(t0 * 100)), int(round((t0 + span) * 100))
-    n_tot = len(d["sp"])
-    i0 = max(0, min(n_tot, i0))
-    i1 = max(i0, min(n_tot, i1))
-    step = max(1, (i1 - i0) // 600)
-    sp_vals = [round(float(v), 3) for v in d["sp"][i0:i1:step]]
-    mu_vals = [round(float(v), 3) for v in d["mu"][i0:i1:step]]
-    if "sg" in d.files:
-        sg_vals = [round(float(v), 3) for v in d["sg"][i0:i1:step]]
+    entry = {
+        "sp": d["sp"].astype(np.float32),
+        "mu": d["mu"].astype(np.float32),
+        "sg": d["sg"].astype(np.float32) if "sg" in d.files else None,
+    }
+    _score_cache.clear()
+    _score_cache[key] = (mtime, entry)
+    return entry
 
-print(json.dumps({"img": str(out_png) if out_png.is_file() else "", "sp": sp_vals, "mu": mu_vals, "sg": sg_vals}))
+for raw_line in sys.stdin:
+    line = raw_line.strip()
+    if not line:
+        continue
+    try:
+        req = json.loads(line)
+        if req.get("cmd") == "quit":
+            break
+        wav_p = Path(req["wav"])
+        t0 = float(req["t0"])
+        span = float(req["span"])
+        out_png = Path(req["out"])
+
+        img_out = ""
+        if wav_p.is_file():
+            with sf.SoundFile(str(wav_p)) as f:
+                sr = int(f.samplerate)
+                tot = len(f)
+                f0 = max(0, min(tot, int(round(t0 * sr))))
+                f1 = max(f0, min(tot, int(round((t0 + span) * sr))))
+                f.seek(f0)
+                y = f.read(frames=f1 - f0, dtype="float32", always_2d=False)
+            if getattr(y, "ndim", 1) > 1:
+                y = y.mean(axis=1)
+            if sr != 16000 and len(y) > 0:
+                y = librosa.resample(y, orig_sr=sr, target_sr=16000)
+                sr = 16000
+            if len(y) >= 256:
+                S = librosa.power_to_db(
+                    librosa.feature.melspectrogram(y=y, sr=sr, n_fft=512, hop_length=256, n_mels=64, fmax=8000),
+                    ref=np.max,
+                )
+                S_norm = np.clip((S + 80.0) / 80.0, 0.0, 1.0)[::-1]
+                if S_norm.shape[1] > 1200:
+                    col_step = max(1, S_norm.shape[1] // 1200)
+                    S_norm = S_norm[:, ::col_step]
+                out_png.parent.mkdir(parents=True, exist_ok=True)
+                plt.imsave(str(out_png), S_norm, cmap="magma", vmin=0.0, vmax=1.0)
+                if out_png.is_file():
+                    img_out = str(out_png)
+
+        sp_vals, mu_vals, sg_vals = [], [], []
+        sc = _load_scores(wav_p.with_name(wav_p.stem + "_scores.npz"))
+        if sc is not None:
+            n_tot = len(sc["sp"])
+            i0 = max(0, min(n_tot, int(round(t0 * 100))))
+            i1 = max(i0, min(n_tot, int(round((t0 + span) * 100))))
+            step = max(1, (i1 - i0) // 600)
+            sp_vals = [round(float(v), 3) for v in sc["sp"][i0:i1:step]]
+            mu_vals = [round(float(v), 3) for v in sc["mu"][i0:i1:step]]
+            if sc["sg"] is not None:
+                sg_vals = [round(float(v), 3) for v in sc["sg"][i0:i1:step]]
+
+        print("__SPEC_JSON__:" + json.dumps({"img": img_out, "sp": sp_vals, "mu": mu_vals, "sg": sg_vals}), flush=True)
+    except Exception as exc:
+        print("__SPEC_JSON__:" + json.dumps({"error": str(exc)}), flush=True)
 """
+
+
+class SpectrogramServer:
+    """Persistent .venv Python worker that renders mel spectrograms cleanly in milliseconds."""
+
+    def __init__(self, venv_py: Path) -> None:
+        self.venv_py = Path(venv_py)
+        self._lock = threading.Lock()
+        self._proc: Optional[subprocess.Popen] = None
+
+    def _ensure_proc(self) -> subprocess.Popen:
+        if self._proc is not None and self._proc.poll() is None:
+            return self._proc
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+        self._proc = subprocess.Popen(
+            [str(self.venv_py), "-u", "-c", _SPEC_SERVER_CODE],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            creationflags=creationflags,
+        )
+        return self._proc
+
+    def render(self, wav_path: Path, t0: float, span: float, out_png: Path) -> dict:
+        req = json.dumps({"wav": str(wav_path), "t0": t0, "span": span, "out": str(out_png)})
+        with self._lock:
+            for attempt in range(2):
+                proc = self._ensure_proc()
+                try:
+                    assert proc.stdin is not None and proc.stdout is not None
+                    proc.stdin.write(req + "\n")
+                    proc.stdin.flush()
+                    while True:
+                        line = proc.stdout.readline()
+                        if not line:
+                            raise BrokenPipeError("SpectrogramServer terminated")
+                        if line.startswith("__SPEC_JSON__:"):
+                            return json.loads(line[len("__SPEC_JSON__:"):])
+                except Exception:
+                    self.close()
+                    if attempt == 1:
+                        return {}
+        return {}
+
+    def close(self) -> None:
+        proc = self._proc
+        self._proc = None
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None and proc.stdin is not None:
+                proc.stdin.write(json.dumps({"cmd": "quit"}) + "\n")
+                proc.stdin.flush()
+                proc.wait(timeout=1.5)
+        except Exception:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+
+
+_SHARED_SPEC_SERVERS: Dict[str, SpectrogramServer] = {}
+_SHARED_SERVERS_LOCK = threading.Lock()
+
+
+def _get_spec_server(venv_py: Path) -> SpectrogramServer:
+    key = str(Path(venv_py).resolve())
+    with _SHARED_SERVERS_LOCK:
+        srv = _SHARED_SPEC_SERVERS.get(key)
+        if srv is None:
+            srv = SpectrogramServer(Path(venv_py))
+            _SHARED_SPEC_SERVERS[key] = srv
+        return srv
+
+
+def shutdown_spectrogram_servers() -> None:
+    """Terminate all persistent spectrogram rendering processes cleanly."""
+    with _SHARED_SERVERS_LOCK:
+        servers = list(_SHARED_SPEC_SERVERS.values())
+        _SHARED_SPEC_SERVERS.clear()
+    for srv in servers:
+        srv.close()
 
 
 class SpectrogramWorker(QThread):
@@ -188,20 +323,9 @@ class SpectrogramWorker(QThread):
         }
 
         if self.venv_py and self.venv_py.is_file() and self.wav_path.is_file():
-            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
-            try:
-                res = subprocess.run(
-                    [str(self.venv_py), "-c", _SPEC_HELPER_CODE, str(self.wav_path), str(self.t0), str(self.span), str(self.out_png)],
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                    creationflags=creationflags,
-                )
-                if res.returncode == 0 and res.stdout.strip():
-                    data = json.loads(res.stdout.strip().splitlines()[-1])
-                    payload.update(data)
-            except Exception:
-                pass
+            data = _get_spec_server(self.venv_py).render(self.wav_path, self.t0, self.span, self.out_png)
+            if data and not data.get("error"):
+                payload.update(data)
 
         if not payload["img"]:
             payload["wave_bins"] = self._stdlib_waveform_bins()
