@@ -2,7 +2,6 @@
 import json
 from pathlib import Path
 from typing import List, Optional
-from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -28,12 +27,14 @@ import env_manager
 from gui.theme import set_prop
 from gui.workers import SubprocessWorker
 from project_state import discover_videos
+from PySide6.QtCore import Qt, Signal
 
 
 class PipelineTab(QWidget):
-    """Run Steps 1-6 inside .venv sequentially (great for both full videos and live demo)."""
+    """Run Steps 1-6 inside .venv sequentially."""
 
     project_ready = Signal(str)  # emits selected/created video folder path
+    pipeline_completed = Signal(str, list)  # emits (video_dir, completed_steps)
 
     def __init__(self, get_env_info_cb=None, get_device_cb=None, parent=None) -> None:
         super().__init__(parent)
@@ -66,7 +67,7 @@ class PipelineTab(QWidget):
 
         src_lay.addWidget(QLabel("Video URL:"), 0, 0)
         self.txt_url = QLineEdit()
-        self.txt_url.setPlaceholderText("Paste YouTube or video URL here for Step 1 / Live Demo...")
+        self.txt_url.setPlaceholderText("Paste video URL...")
         src_lay.addWidget(self.txt_url, 0, 1)
         self.btn_download = QPushButton("Step 1: Download Only")
         self.btn_download.clicked.connect(lambda: self._run_steps([1]))
@@ -114,10 +115,16 @@ class PipelineTab(QWidget):
 
         opt_lay.addWidget(QLabel("ASR Model A:"), 1, 0)
         self.txt_model_a = QLineEdit("NAMAA-Space/cohere-transcribe-arabic-07-2026-int4")
+        self.txt_model_a.setReadOnly(True)
+        self.txt_model_a.setFocusPolicy(Qt.NoFocus)
+        self.txt_model_a.setToolTip("Configured ASR Model A checkpoint (locked)")
         opt_lay.addWidget(self.txt_model_a, 1, 1, 1, 2)
 
         opt_lay.addWidget(QLabel("ASR Model B:"), 1, 3)
         self.txt_model_b = QLineEdit("audarai/Audar-ASR-V1-Flash")
+        self.txt_model_b.setReadOnly(True)
+        self.txt_model_b.setFocusPolicy(Qt.NoFocus)
+        self.txt_model_b.setToolTip("Configured ASR Model B checkpoint (locked)")
         opt_lay.addWidget(self.txt_model_b, 1, 4, 1, 2)
 
         self.chk_squim = QCheckBox("Use torchaudio SQUIM (Step 5)")
@@ -159,8 +166,6 @@ class PipelineTab(QWidget):
         opt_lay.addWidget(self.vram_frame, 4, 0, 1, 6)
 
         self.cmb_device.currentIndexChanged.connect(self._update_vram_banner)
-        self.txt_model_a.textChanged.connect(self._update_vram_banner)
-        self.txt_model_b.textChanged.connect(self._update_vram_banner)
         self.spn_bs.valueChanged.connect(self._update_vram_banner)
         self.chk_4bit.toggled.connect(self._update_vram_banner)
 
@@ -406,10 +411,10 @@ class PipelineTab(QWidget):
             parent=self,
         )
         self._worker.log_line.connect(self.log_view.appendPlainText)
-        self._worker.finished_ok.connect(lambda ok, msg: self._on_finished(ok, msg, marker))
+        self._worker.finished_ok.connect(lambda ok, msg: self._on_finished(ok, msg, marker, list(steps)))
         self._worker.start()
 
-    def _on_finished(self, ok: bool, msg: str, marker: str) -> None:
+    def _on_finished(self, ok: bool, msg: str, marker: str, steps: List[int]) -> None:
         self._set_busy(False)
         self.log_view.appendPlainText(f"--- {msg} ---")
         vdir = None
@@ -419,6 +424,6 @@ class PipelineTab(QWidget):
             mp.unlink(missing_ok=True)
         self.refresh_videos(select_dir=vdir)
         if ok and vdir:
-            self.project_ready.emit(vdir)
+            self.pipeline_completed.emit(vdir, steps)
         elif not ok:
             QMessageBox.warning(self, "Pipeline Error", msg)

@@ -188,12 +188,14 @@ class SpectrogramWorker(QThread):
         }
 
         if self.venv_py and self.venv_py.is_file() and self.wav_path.is_file():
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
             try:
                 res = subprocess.run(
                     [str(self.venv_py), "-c", _SPEC_HELPER_CODE, str(self.wav_path), str(self.t0), str(self.span), str(self.out_png)],
                     capture_output=True,
                     text=True,
                     timeout=30,
+                    creationflags=creationflags,
                 )
                 if res.returncode == 0 and res.stdout.strip():
                     data = json.loads(res.stdout.strip().splitlines()[-1])

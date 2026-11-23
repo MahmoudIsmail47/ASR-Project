@@ -259,6 +259,12 @@ QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus, QTextEdi
     border-color: #3B82F6;
 }
 
+QLineEdit:read-only {
+    background-color: #111827;
+    border-color: #1E293B;
+    color: #94A3B8;
+}
+
 QComboBox::drop-down {
     border: none;
     width: 22px;
@@ -389,6 +395,23 @@ QScrollBar::handle:horizontal:hover {
 
 QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {
     width: 0px;
+}
+
+QScrollBar[timeline="true"]:horizontal {
+    background: #0F172A;
+    border: 1px solid #283548;
+    height: 14px;
+    border-radius: 6px;
+}
+
+QScrollBar[timeline="true"]::handle:horizontal {
+    background: #3B82F6;
+    min-width: 36px;
+    border-radius: 5px;
+}
+
+QScrollBar[timeline="true"]::handle:horizontal:hover {
+    background: #60A5FA;
 }
 """
 

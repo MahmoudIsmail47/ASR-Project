@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSizePolicy,
     QTabWidget,
+    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -34,7 +35,7 @@ class MainWindow(QMainWindow):
 
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("Arabic Speech Corpus Studio (Steps 1-8)")
+        self.setWindowTitle("Arabic Speech Corpus Studio")
         self.resize(1260, 760)
 
         self.project: Optional[CorpusProject] = None
@@ -47,6 +48,9 @@ class MainWindow(QMainWindow):
         self._review_timer.start()
 
         QShortcut(QKeySequence("Ctrl+S"), self, activated=self._save_active_project)
+        QShortcut(QKeySequence.Undo, self, activated=self._on_undo_shortcut)
+        QShortcut(QKeySequence.Redo, self, activated=self._on_redo_shortcut)
+        QShortcut(QKeySequence("Ctrl+Shift+Z"), self, activated=self._on_redo_shortcut)
         self.refresh_video_list()
 
         # Sync initial environment & open Pipeline directly only when deps, compute mode, AND models are ready
@@ -95,6 +99,10 @@ class MainWindow(QMainWindow):
         self.cmb_project.currentIndexChanged.connect(self._on_project_combo_changed)
         bar.addWidget(self.cmb_project, 1)
 
+        self.btn_undo = QPushButton("Undo")
+        self.btn_redo = QPushButton("Redo")
+        self.btn_undo.setEnabled(False)
+        self.btn_redo.setEnabled(False)
         self.btn_reload = QPushButton("Reload")
         self.btn_save = QPushButton("Save (Ctrl+S)")
         set_prop(self.btn_save, "variant", "primary")
@@ -103,11 +111,16 @@ class MainWindow(QMainWindow):
         self.btn_pause_timer = QPushButton("Pause Timer")
         self.lbl_dirty = QLabel("")
 
+        self.btn_undo.clicked.connect(self._undo_project_edit)
+        self.btn_redo.clicked.connect(self._redo_project_edit)
         self.btn_reload.clicked.connect(lambda: self.refresh_video_list(preserve_current=True))
         self.btn_save.clicked.connect(self._save_active_project)
         self.btn_pause_timer.clicked.connect(self._toggle_timer)
 
-        for w in (self.btn_reload, self.btn_save, self.lbl_timer, self.btn_pause_timer, self.lbl_dirty):
+        for w in (
+            self.btn_undo, self.btn_redo, self.btn_reload, self.btn_save,
+            self.lbl_timer, self.btn_pause_timer, self.lbl_dirty,
+        ):
             bar.addWidget(w)
         root.addWidget(top_card)
 
@@ -135,8 +148,9 @@ class MainWindow(QMainWindow):
             lambda mode: self.pipeline_tab.sync_environment(None, device_mode=mode)
         )
         self.pipeline_tab.project_ready.connect(self._on_pipeline_project_ready)
+        self.pipeline_tab.pipeline_completed.connect(self._on_pipeline_completed)
         self.regions_tab.project_modified.connect(self._on_project_modified_from_regions)
-        self.review_tab.project_modified.connect(self._sync_dirty_badge)
+        self.review_tab.project_modified.connect(self._on_project_modified_from_review)
 
     def refresh_video_list(self, select_dir: Optional[str] = None, preserve_current: bool = False) -> None:
         cur = select_dir or (str(self.project.video_dir) if preserve_current and self.project else None)
@@ -172,6 +186,7 @@ class MainWindow(QMainWindow):
         self.regions_tab.set_project(self.project)
         self.review_tab.set_project(self.project)
         self._sync_dirty_badge()
+        self._sync_history_buttons()
         self._update_timer_label()
 
     def _on_project_combo_changed(self, idx: int) -> None:
@@ -183,10 +198,88 @@ class MainWindow(QMainWindow):
         self.refresh_video_list(select_dir=vdir)
         self.tabs.setCurrentWidget(self.review_tab)
 
+    def _on_pipeline_completed(self, vdir: str, steps: list) -> None:
+        self.refresh_video_list(select_dir=vdir)
+        if self.project and any(s in steps for s in (3, 4, 5, 6)):
+            self.project.sync_from_pipeline_csvs(keep_human_edits=True)
+            self.project.save()
+            self.regions_tab.refresh_from_project()
+            self.review_tab.refresh_from_project()
+            self._sync_dirty_badge()
+            self._sync_history_buttons()
+        if any(s in steps for s in (4, 5, 6)):
+            self.tabs.setCurrentWidget(self.review_tab)
+        elif 3 in steps:
+            self.tabs.setCurrentWidget(self.regions_tab)
+
     def _on_project_modified_from_regions(self) -> None:
         if self.project:
-            self.review_tab.refresh_table()
+            self.review_tab.refresh_from_project()
         self._sync_dirty_badge()
+        self._sync_history_buttons()
+
+    def _on_project_modified_from_review(self) -> None:
+        self._sync_dirty_badge()
+        self._sync_history_buttons()
+
+    def _delegate_text_history(self, is_redo: bool) -> bool:
+        fw = QApplication.focusWidget()
+        if isinstance(fw, QTextEdit) and not fw.isReadOnly():
+            doc = fw.document()
+            if doc.isRedoAvailable() if is_redo else doc.isUndoAvailable():
+                fw.redo() if is_redo else fw.undo()
+                return True
+        elif isinstance(fw, QLineEdit) and not fw.isReadOnly():
+            if fw.isRedoAvailable() if is_redo else fw.isUndoAvailable():
+                fw.redo() if is_redo else fw.undo()
+                return True
+        return False
+
+    def _on_undo_shortcut(self) -> None:
+        if not self._delegate_text_history(is_redo=False):
+            self._undo_project_edit()
+
+    def _on_redo_shortcut(self) -> None:
+        if not self._delegate_text_history(is_redo=True):
+            self._redo_project_edit()
+
+    def _undo_project_edit(self) -> None:
+        if not self.project or not self.project.can_undo():
+            return
+        self.regions_tab._stop_playback()
+        self.review_tab._stop_playback()
+        self.project.undo()
+        self.regions_tab.refresh_from_project()
+        self.review_tab.refresh_from_project()
+        self._sync_dirty_badge()
+        self._sync_history_buttons()
+
+    def _redo_project_edit(self) -> None:
+        if not self.project or not self.project.can_redo():
+            return
+        self.regions_tab._stop_playback()
+        self.review_tab._stop_playback()
+        self.project.redo()
+        self.regions_tab.refresh_from_project()
+        self.review_tab.refresh_from_project()
+        self._sync_dirty_badge()
+        self._sync_history_buttons()
+
+    def _sync_history_buttons(self) -> None:
+        if not self.project:
+            self.btn_undo.setEnabled(False)
+            self.btn_redo.setEnabled(False)
+            self.btn_undo.setToolTip("Undo (Ctrl+Z)")
+            self.btn_redo.setToolTip("Redo (Ctrl+Y)")
+            return
+        can_u = self.project.can_undo()
+        can_r = self.project.can_redo()
+        self.btn_undo.setEnabled(can_u)
+        self.btn_redo.setEnabled(can_r)
+        ulbl = self.project.undo_label()
+        rlbl = self.project.redo_label()
+        self.btn_undo.setToolTip(f"Undo {ulbl} (Ctrl+Z)" if can_u else "Nothing to undo (Ctrl+Z)")
+        self.btn_redo.setToolTip(f"Redo {rlbl} (Ctrl+Y)" if can_r else "Nothing to redo (Ctrl+Y)")
 
     def _on_annotator_changed(self, text: str) -> None:
         if self.project:
@@ -196,6 +289,7 @@ class MainWindow(QMainWindow):
         if self.project:
             self.project.save()
             self._sync_dirty_badge()
+            self._sync_history_buttons()
 
     def _sync_dirty_badge(self) -> None:
         if self.project and self.project.dirty:

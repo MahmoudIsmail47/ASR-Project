@@ -262,6 +262,61 @@ def _load_16k_mono(wav_path: Path) -> np.ndarray:
     return np.asarray(audio, dtype=np.float32)
 
 
+def _align_model_dtype_for_cuda(model, target_dtype) -> None:
+    """Align stray bfloat16 modules/params/quant_states to target_dtype on float16 GPUs."""
+    bf16 = getattr(torch, "bfloat16", None)
+    if bf16 is None or target_dtype != getattr(torch, "float16", None):
+        return
+    if hasattr(model, "modules"):
+        for mod in model.modules():
+            if getattr(mod, "compute_dtype", None) == bf16:
+                mod.compute_dtype = target_dtype
+            w = getattr(mod, "weight", None)
+            qs = getattr(w, "quant_state", None) if w is not None else None
+            if qs is not None and getattr(qs, "dtype", None) == bf16:
+                qs.dtype = target_dtype
+    if hasattr(model, "parameters"):
+        for p in model.parameters():
+            if (
+                getattr(p, "quant_state", None) is None
+                and hasattr(p, "is_floating_point")
+                and p.is_floating_point()
+                and getattr(p, "dtype", None) == bf16
+            ):
+                p.data = p.data.to(target_dtype)
+    if hasattr(model, "buffers"):
+        for b in model.buffers():
+            if hasattr(b, "is_floating_point") and b.is_floating_point() and getattr(b, "dtype", None) == bf16:
+                b.data = b.data.to(target_dtype)
+    cfg = getattr(model, "config", None)
+    if cfg is not None and getattr(cfg, "torch_dtype", None) == bf16:
+        cfg.torch_dtype = target_dtype
+
+
+def _get_input_dtype(model, fallback_dtype):
+    """Return the actual floating-point dtype expected by audio front-end layers."""
+    for attr_path in (
+        ("encoder", "subsampling"),
+        ("model", "encoder", "subsampling"),
+        ("audio_tower",),
+        ("encoder",),
+    ):
+        cur = model
+        for attr in attr_path:
+            cur = getattr(cur, attr, None)
+            if cur is None:
+                break
+        if cur is not None and hasattr(cur, "parameters"):
+            for p in cur.parameters():
+                if hasattr(p, "is_floating_point") and p.is_floating_point():
+                    return p.dtype
+    if hasattr(model, "parameters"):
+        for p in model.parameters():
+            if hasattr(p, "is_floating_point") and p.is_floating_point():
+                return p.dtype
+    return getattr(model, "dtype", fallback_dtype)
+
+
 class CohereTranscribeBackend(BaseASRBackend):
     """Hugging Face CohereAsrForConditionalGeneration backend (supports pre-quantized INT4 & runtime 4-bit)."""
 
@@ -282,6 +337,7 @@ class CohereTranscribeBackend(BaseASRBackend):
         from transformers import AutoProcessor, CohereAsrForConditionalGeneration
 
         dtype = _pick_torch_dtype(self.device)
+        self.dtype = dtype
         is_prequant = any(tok in model_id.lower() for tok in ("int4", "4bit", "bnb"))
         load_kw = {
             "device_map": "auto" if self.device == "cuda" else None,
@@ -295,6 +351,8 @@ class CohereTranscribeBackend(BaseASRBackend):
             self.model = CohereAsrForConditionalGeneration.from_pretrained(model_id, **load_kw)
             if self.device != "cuda" and not is_prequant:
                 self.model.to(self.device)
+            if self.device == "cuda" and dtype == getattr(torch, "float16", None):
+                _align_model_dtype_for_cuda(self.model, dtype)
             self.model.eval()
         except Exception as exc:
             msg = str(exc)
@@ -324,7 +382,7 @@ class CohereTranscribeBackend(BaseASRBackend):
             punctuation=self.punctuation,
         )
         dev = getattr(self.model, "device", self.device)
-        m_dtype = getattr(self.model, "dtype", torch.float16 if self.device == "cuda" else torch.float32)
+        m_dtype = _get_input_dtype(self.model, self.dtype)
         moved = {}
         for k, v in inputs.items():
             if hasattr(v, "to"):
@@ -358,6 +416,7 @@ class QwenAsrBackend(BaseASRBackend):
         self.mode = "hf_qwen3_asr"
 
         dtype = _pick_torch_dtype(self.device)
+        self.dtype = dtype
         try:
             from transformers import AutoProcessor, Qwen3ASRForConditionalGeneration
 
@@ -371,6 +430,8 @@ class QwenAsrBackend(BaseASRBackend):
             self.model = Qwen3ASRForConditionalGeneration.from_pretrained(model_id, **load_kw)
             if self.device != "cuda" and not load_in_4bit:
                 self.model.to(self.device)
+            if self.device == "cuda" and dtype == getattr(torch, "float16", None):
+                _align_model_dtype_for_cuda(self.model, dtype)
             self.model.eval()
         except ImportError:
             try:
@@ -406,7 +467,7 @@ class QwenAsrBackend(BaseASRBackend):
     def transcribe_batch(self, wav_paths: List[Path]) -> List[str]:
         if self.mode == "hf_qwen3_asr":
             dev = getattr(self.model, "device", self.device)
-            m_dtype = getattr(self.model, "dtype", torch.float16 if self.device == "cuda" else torch.float32)
+            m_dtype = _get_input_dtype(self.model, self.dtype)
             out: List[str] = []
             for p in wav_paths:
                 audio_arr = _load_16k_mono(p)

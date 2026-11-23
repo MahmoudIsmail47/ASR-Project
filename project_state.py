@@ -1,4 +1,5 @@
 # project_state.py -- Pure-stdlib state model, overrides, audit log & WAV slicing for Step 8 GUI
+import copy
 import csv
 import datetime as dt
 import difflib
@@ -184,6 +185,9 @@ class CorpusProject:
         self.items: List[dict] = []
         self.review_seconds: float = 0.0
         self.dirty: bool = False
+        self._undo_stack: List[Tuple[str, List[dict], List[dict]]] = []
+        self._redo_stack: List[Tuple[str, List[dict], List[dict]]] = []
+        self._max_history: int = 100
         self.load()
 
     def _normalize_region(self, row: dict) -> dict:
@@ -212,12 +216,17 @@ class CorpusProject:
         return item
 
     def load(self) -> None:
+        self._undo_stack.clear()
+        self._redo_stack.clear()
         self.regions = [self._normalize_region(r) for r in _read_csv_dicts(self.regions_csv)]
         self.regions.sort(key=lambda r: r["start"])
 
         if self.corpus_csv.is_file():
             self.items = [self._normalize_item(r) for r in _read_csv_dicts(self.corpus_csv)]
             self.items.sort(key=lambda r: r["start"])
+            if self._pipeline_csvs_newer_than_corpus():
+                if self.sync_from_pipeline_csvs(keep_human_edits=True):
+                    _write_csv_dicts(self.corpus_csv, self.items, CORPUS_COLS)
         else:
             self.items = self._build_initial_items()
 
@@ -225,6 +234,74 @@ class CorpusProject:
             st = json.loads(self.stats_path.read_text(encoding="utf-8"))
             self.review_seconds = float(st.get("review_seconds", 0.0))
         self.dirty = False
+
+    def _pipeline_csvs_newer_than_corpus(self) -> bool:
+        if not self.corpus_csv.is_file():
+            return False
+        corpus_mtime = self.corpus_csv.stat().st_mtime
+        for p in (self.segments_csv, self.snr_csv, self.asr_csv, self.dialect_csv):
+            if p.is_file() and p.stat().st_mtime > corpus_mtime:
+                return True
+
+        by_id = {it["item_id"]: it for it in self.items}
+        if self.segments_csv.is_file():
+            segs = _read_csv_dicts(self.segments_csv)
+            seg_ids = {r.get("seg_id", "") for r in segs if r.get("seg_id")}
+            cur_seg_ids = {it["item_id"] for it in self.items if it.get("source") == "segment"}
+            if seg_ids and seg_ids != cur_seg_ids:
+                return True
+        if self.snr_csv.is_file():
+            for r in _read_csv_dicts(self.snr_csv):
+                sid = r.get("seg_id", "")
+                if sid in by_id and str(r.get("snr_combined_db", "")) != "" and str(by_id[sid].get("snr_combined_db", "")) == "":
+                    return True
+        if self.asr_csv.is_file():
+            for r in _read_csv_dicts(self.asr_csv):
+                sid = r.get("seg_id", "")
+                if sid in by_id and str(r.get("asr_a", "")) != "" and str(by_id[sid].get("asr_a", "")) == "":
+                    return True
+        return False
+
+    def sync_from_pipeline_csvs(self, keep_human_edits: bool = True) -> bool:
+        """Merge latest Step 4-6 pipeline CSVs into items while preserving human overrides."""
+        fresh = self._build_initial_items()
+        if keep_human_edits and self.items:
+            old_map = {it["item_id"]: it for it in self.items}
+            metric_preserve = (
+                "snr_energy_db", "snr_energy_source", "snr_wada_db", "snr_squim_db",
+                "squim_stoi", "squim_pesq", "snr_combined_db", "snr_label", "snr_source",
+                "asr_a", "asr_b", "asr_a_norm", "asr_b_norm", "wer", "cer", "word_diff",
+                "final_transcript", "status", "transcript_source", "asr_model_a", "asr_model_b",
+                "dialect", "dialect_conf", "dialect_top2",
+            )
+            for it in fresh:
+                old = old_map.get(it["item_id"])
+                if not old:
+                    continue
+                if old.get("snr_source") == "human_override":
+                    it["snr_label"] = old.get("snr_label", it["snr_label"])
+                    it["snr_source"] = "human_override"
+                if str(old.get("transcript_source", "")).startswith("human_"):
+                    it["final_transcript"] = old.get("final_transcript", "")
+                    it["status"] = old.get("status", it["status"])
+                    it["transcript_source"] = old.get("transcript_source", "")
+                if old.get("edited_by"):
+                    it["edited_by"] = old["edited_by"]
+                if old.get("edit_notes"):
+                    it["edit_notes"] = old["edit_notes"]
+                if not it.get("asr_a") and old.get("asr_a"):
+                    for k in (
+                        "asr_a", "asr_b", "asr_a_norm", "asr_b_norm", "wer", "cer", "word_diff",
+                        "final_transcript", "status", "transcript_source", "asr_model_a", "asr_model_b",
+                    ):
+                        if old.get(k, "") not in ("", None):
+                            it[k] = old[k]
+                for k in metric_preserve:
+                    if it.get(k, "") in ("", None) and old.get(k, "") not in ("", None):
+                        it[k] = old[k]
+        changed = fresh != self.items
+        self.items = fresh
+        return changed
 
     def _build_initial_items(self) -> List[dict]:
         segs = _read_csv_dicts(self.segments_csv)
@@ -268,19 +345,68 @@ class CorpusProject:
 
     def reload_automatic_segments(self, keep_human_edits: bool = True) -> None:
         """Refresh items from pipeline CSVs (e.g. after resegment_region) preserving human edits."""
-        fresh = self._build_initial_items()
-        if keep_human_edits:
-            old_map = {it["item_id"]: it for it in self.items}
-            for idx, it in enumerate(fresh):
-                old = old_map.get(it["item_id"])
-                if old and (
-                    str(old.get("transcript_source", "")).startswith("human_")
-                    or old.get("snr_source") == "human_override"
-                    or old.get("edited_by")
-                ):
-                    fresh[idx] = old
-        self.items = fresh
+        self._push_undo("Re-segment region")
+        self.sync_from_pipeline_csvs(keep_human_edits=keep_human_edits)
         self.dirty = True
+
+    def _push_undo(self, label: str) -> None:
+        self._undo_stack.append((label, copy.deepcopy(self.regions), copy.deepcopy(self.items)))
+        if len(self._undo_stack) > self._max_history:
+            self._undo_stack.pop(0)
+        self._redo_stack.clear()
+
+    def can_undo(self) -> bool:
+        return len(self._undo_stack) > 0
+
+    def can_redo(self) -> bool:
+        return len(self._redo_stack) > 0
+
+    def undo_label(self) -> str:
+        return self._undo_stack[-1][0] if self._undo_stack else ""
+
+    def redo_label(self) -> str:
+        return self._redo_stack[-1][0] if self._redo_stack else ""
+
+    def _reconcile_segment_wavs(self, prev_items: List[dict]) -> None:
+        active_files = {it.get("file", "") for it in self.items if it.get("file")}
+        for prev in prev_items:
+            pf = prev.get("file", "")
+            if pf and pf not in active_files:
+                (self.seg_dir / pf).unlink(missing_ok=True)
+        if not self.wav_path.is_file():
+            return
+        for it in self.items:
+            fname = it.get("file", "")
+            if it.get("source") == "segment" and fname:
+                fpath = self.seg_dir / fname
+                if not fpath.is_file():
+                    slice_wav_pcm16(self.wav_path, it["start"], it["end"], fpath)
+
+    def undo(self) -> Optional[str]:
+        if not self._undo_stack:
+            return None
+        label, prev_regions, prev_items = self._undo_stack.pop()
+        self._redo_stack.append((label, copy.deepcopy(self.regions), copy.deepcopy(self.items)))
+        old_items = self.items
+        self.regions = copy.deepcopy(prev_regions)
+        self.items = copy.deepcopy(prev_items)
+        self._reconcile_segment_wavs(old_items)
+        self._log_change("project", "history", "undo", "state", "", label)
+        self.dirty = True
+        return label
+
+    def redo(self) -> Optional[str]:
+        if not self._redo_stack:
+            return None
+        label, next_regions, next_items = self._redo_stack.pop()
+        self._undo_stack.append((label, copy.deepcopy(self.regions), copy.deepcopy(self.items)))
+        old_items = self.items
+        self.regions = copy.deepcopy(next_regions)
+        self.items = copy.deepcopy(next_items)
+        self._reconcile_segment_wavs(old_items)
+        self._log_change("project", "history", "redo", "state", "", label)
+        self.dirty = True
+        return label
 
     def _log_change(
         self,
@@ -337,6 +463,9 @@ class CorpusProject:
         if min_b >= max_b:
             return left["end"]
         clamped = round(max(min_b, min(max_b, float(new_boundary_s))), 2)
+        if abs(left["end"] - clamped) < 1e-6 and abs(right["start"] - clamped) < 1e-6:
+            return clamped
+        self._push_undo("Adjust region border")
         old_end, old_start = left["end"], right["start"]
         left["end"] = clamped
         left["source"] = "human"
@@ -354,6 +483,7 @@ class CorpusProject:
         old = reg["label"]
         if old == new_label:
             return
+        self._push_undo("Change region label")
         reg["label"] = new_label
         reg["source"] = "human"
         self._log_change("region", region_id, "relabel", "label", old, new_label)
@@ -365,6 +495,7 @@ class CorpusProject:
         split_s = round(float(split_s), 2)
         if not (reg["start"] + 0.10 <= split_s <= reg["end"] - 0.10):
             raise ValueError("Split point must stay at least 0.10 s inside the region")
+        self._push_undo("Split region")
         new_id = max((r["region_id"] for r in self.regions), default=-1) + 1
         old_end = reg["end"]
         reg["end"] = split_s
@@ -387,6 +518,7 @@ class CorpusProject:
         rb = self._find_region(id_b)
         if not ra or not rb or id_a == id_b:
             raise ValueError("Two distinct valid region IDs required")
+        self._push_undo("Merge regions")
         old_span = [ra["start"], ra["end"], rb["start"], rb["end"]]
         ra["start"] = min(ra["start"], rb["start"])
         ra["end"] = max(ra["end"], rb["end"])
@@ -399,6 +531,7 @@ class CorpusProject:
         reg = self._find_region(region_id)
         if not reg:
             return
+        self._push_undo("Delete region")
         self.regions = [r for r in self.regions if r["region_id"] != region_id]
         self._log_change("region", region_id, "delete", "region", reg, None)
 
@@ -408,6 +541,7 @@ class CorpusProject:
         s, e = round(float(start_s), 2), round(float(end_s), 2)
         if e <= s + 0.10:
             raise ValueError("Region end must exceed start by > 0.10 s")
+        self._push_undo("Add region")
         new_id = max((r["region_id"] for r in self.regions), default=-1) + 1
         reg = {"region_id": new_id, "start": s, "end": e, "label": label, "confidence": 1.0, "source": "human"}
         self.regions.append(reg)
@@ -450,6 +584,7 @@ class CorpusProject:
         ns, ne = round(float(new_start), 3), round(float(new_end), 3)
         if ne <= ns + 0.5:
             raise ValueError("Segment duration must be > 0.5 s")
+        self._push_undo("Move segment")
         old_vals = [it["start"], it["end"], it["item_id"]]
         old_file = it.get("file", "")
         it["start"] = ns
@@ -471,6 +606,7 @@ class CorpusProject:
         sp = round(float(split_s), 3)
         if not (it["start"] + 0.5 <= sp <= it["end"] - 0.5):
             raise ValueError("Split point must leave >= 0.5 s on both sides")
+        self._push_undo("Split segment")
         old_end = it["end"]
         old_file = it.get("file", "")
 
@@ -508,6 +644,7 @@ class CorpusProject:
         ib = self.find_item(id_b)
         if not ia or not ib or id_a == id_b:
             raise ValueError("Two distinct valid segments required")
+        self._push_undo("Merge segments")
         if ia["start"] > ib["start"]:
             ia, ib = ib, ia
         old_files = [ia.get("file", ""), ib.get("file", "")]
@@ -541,6 +678,7 @@ class CorpusProject:
         it = self.find_item(item_id)
         if not it:
             return
+        self._push_undo("Delete segment")
         if it.get("source") == "segment" and it.get("file"):
             (self.seg_dir / it["file"]).unlink(missing_ok=True)
             (self.seg_dir / f"{item_id}.txt").unlink(missing_ok=True)
@@ -557,6 +695,7 @@ class CorpusProject:
         new_id = make_seg_id(self.video_id, ns, ne)
         if self.find_item(new_id):
             raise ValueError(f"Segment already exists at {ns:.3f}-{ne:.3f} s")
+        self._push_undo("Add segment")
         item = self._normalize_item(
             {
                 "video_id": self.video_id,
@@ -591,6 +730,7 @@ class CorpusProject:
         old = it["label"]
         if old == new_label:
             return
+        self._push_undo("Change segment label")
         it["label"] = new_label
         it["edited_by"] = self.annotator
         if new_label == "music":
@@ -608,15 +748,19 @@ class CorpusProject:
         old = it.get("snr_label", "")
         if old == new_snr_label:
             return
+        self._push_undo("Override SNR")
         it["snr_label"] = new_snr_label
         it["snr_source"] = "human_override"
         it["edited_by"] = self.annotator
         self._log_change("segment", item_id, "override_snr", "snr_label", old, new_snr_label)
 
     def choose_transcript(self, item_id: str, mode: str, custom_text: str = "") -> None:
+        if mode not in ("pick_a", "pick_b", "edit", "difficult"):
+            raise ValueError(f"Unknown transcript action: {mode}")
         it = self.find_item(item_id)
         if not it:
             raise KeyError(f"Segment {item_id} not found")
+        self._push_undo(f"Transcript ({mode})")
         old_status = it.get("status", "")
         old_text = it.get("final_transcript", "")
 
@@ -636,8 +780,6 @@ class CorpusProject:
             it["final_transcript"] = ""
             it["status"] = "difficult"
             it["transcript_source"] = "human_difficult"
-        else:
-            raise ValueError(f"Unknown transcript action: {mode}")
 
         it["edited_by"] = self.annotator
         self._log_change(
@@ -657,6 +799,7 @@ class CorpusProject:
         clean_d = new_dialect.strip()
         if old == clean_d:
             return
+        self._push_undo("Override dialect")
         it["dialect"] = clean_d
         it["edited_by"] = self.annotator
         self._log_change("segment", item_id, "override_dialect", "dialect", old, clean_d)
@@ -665,6 +808,7 @@ class CorpusProject:
         it = self.find_item(item_id)
         if not it:
             return
+        self._push_undo("Recalculate segment metrics")
         for k, v in metrics.items():
             if k in it:
                 it[k] = v

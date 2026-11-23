@@ -5,6 +5,7 @@ from PySide6.QtCore import Qt, QUrl, Signal
 from PySide6.QtGui import QColor, QKeySequence, QShortcut
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -44,7 +45,7 @@ class SummaryAuditDialog(QDialog):
 
     def __init__(self, project: CorpusProject, parent=None) -> None:
         super().__init__(parent)
-        self.setWindowTitle(f"Step 7 Summary & Human Audit Log -- {project.video_id}")
+        self.setWindowTitle(f"Video Summary & Audit Log -- {project.video_id}")
         self.resize(860, 600)
         lay = QVBoxLayout(self)
 
@@ -163,13 +164,15 @@ class ReviewTab(QWidget):
         split = QSplitter(Qt.Horizontal)
 
         # Left: Segment list
-        self.table = QTableWidget(0, 8)
-        self.table.setHorizontalHeaderLabels(["Start", "End", "Dur", "Label", "SNR", "Status", "Dialect", "Flags"])
+        self.table = QTableWidget(0, 9)
+        self.table.setHorizontalHeaderLabels(["Seg ID", "Start", "End", "Dur", "Label", "SNR", "Status", "Dialect", "Flags"])
         self.table.verticalHeader().setVisible(False)
         self.table.setAlternatingRowColors(True)
         self.table.setShowGrid(False)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(5, QHeaderView.Stretch)
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Interactive)
+        self.table.setColumnWidth(0, 190)
+        self.table.horizontalHeader().setSectionResizeMode(6, QHeaderView.Stretch)
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
         self.table.setSelectionMode(QTableWidget.SingleSelection)
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
@@ -181,6 +184,19 @@ class ReviewTab(QWidget):
         rlay = QVBoxLayout(right)
         rlay.setContentsMargins(4, 0, 0, 0)
         rlay.setSpacing(8)
+
+        id_row = QHBoxLayout()
+        id_row.addWidget(QLabel("<b>Segment ID:</b>"))
+        self.txt_seg_id = QLineEdit()
+        self.txt_seg_id.setReadOnly(True)
+        self.txt_seg_id.setPlaceholderText("Select a segment...")
+        self.btn_copy_id = QPushButton("Copy ID")
+        self.btn_copy_id.clicked.connect(
+            lambda: QApplication.clipboard().setText(self.txt_seg_id.text()) if self.txt_seg_id.text() else None
+        )
+        id_row.addWidget(self.txt_seg_id, 1)
+        id_row.addWidget(self.btn_copy_id)
+        rlay.addLayout(id_row)
 
         # Playback controls
         play_box = QGroupBox("Audio Listening (Full Segment && Cut-Point Checks)")
@@ -315,7 +331,7 @@ class ReviewTab(QWidget):
             pick_row.addWidget(b)
         asr_lay.addLayout(pick_row)
 
-        asr_lay.addWidget(QLabel("Final Transcript (editable RTL Arabic):"))
+        asr_lay.addWidget(QLabel("Final Transcript:"))
         self.txt_final = QTextEdit()
         self.txt_final.setLayoutDirection(Qt.RightToLeft)
         self.txt_final.setMinimumHeight(68)
@@ -335,8 +351,8 @@ class ReviewTab(QWidget):
         # Bottom Save / Summary / Export row
         bot = QHBoxLayout()
         self.btn_save_proj = QPushButton("Save Progress (Ctrl+S)")
-        self.btn_summary = QPushButton("Step 7 Summary && Audit Log")
-        self.btn_export = QPushButton("Export Final CSV && .txt Deliverables")
+        self.btn_summary = QPushButton("Summary && Audit Log")
+        self.btn_export = QPushButton("Export Final CSV && .txt Files")
         set_prop(self.btn_export, "variant", "primary")
         self.btn_save_proj.clicked.connect(self._save_project)
         self.btn_summary.clicked.connect(self._show_summary)
@@ -367,6 +383,7 @@ class ReviewTab(QWidget):
         self._current_id = None
         if project is None:
             self.table.setRowCount(0)
+            self.txt_seg_id.clear()
             self.lbl_progress.setText("No video loaded.")
             return
         max_dur = max(60.0, project.duration_sec)
@@ -374,6 +391,22 @@ class ReviewTab(QWidget):
         self.spn_end.setMaximum(max_dur)
         self.spn_split.setMaximum(max_dur)
         self.refresh_table()
+
+    def refresh_from_project(self) -> None:
+        """Refresh table and active editor after Undo/Redo or pipeline step completion."""
+        if not self.project:
+            self.set_project(None)
+            return
+        if self._current_id and not self.project.find_item(self._current_id):
+            self._current_id = None
+        self.refresh_table()
+        if self._current_id and self.project.find_item(self._current_id):
+            self._load_item(self._current_id)
+        elif not self._filtered_items:
+            self.txt_seg_id.clear()
+            self.txt_final.clear()
+            self.view_a.clear()
+            self.view_b.clear()
 
     def refresh_table(self) -> None:
         if not self.project:
@@ -418,6 +451,7 @@ class ReviewTab(QWidget):
 
             snr_txt = f"{it['snr_combined_db']} ({it['snr_label']})" if it.get("snr_combined_db", "") != "" else it.get("snr_label", "-")
             vals = [
+                it["item_id"],
                 f"{it['start']:.2f}",
                 f"{it['end']:.2f}",
                 f"{it['duration']:.2f}",
@@ -429,7 +463,9 @@ class ReviewTab(QWidget):
             ]
             for col_i, txt in enumerate(vals):
                 cell = QTableWidgetItem(txt)
-                if col_i == 5:
+                if col_i == 0:
+                    cell.setToolTip(it["item_id"])
+                if col_i == 6:
                     if txt == "accepted":
                         cell.setForeground(QColor("#4ADE80"))
                     elif txt == "needs_review":
@@ -471,6 +507,7 @@ class ReviewTab(QWidget):
         if not it:
             return
         self._current_id = item_id
+        self.txt_seg_id.setText(it["item_id"])
         self.spn_start.setValue(it["start"])
         self.spn_end.setValue(it["end"])
         self.spn_split.setValue(round((it["start"] + it["end"]) / 2.0, 3))
@@ -542,10 +579,13 @@ class ReviewTab(QWidget):
     def _move_segment(self) -> None:
         if not self.project or not self._current_id:
             return
+        self._stop_playback()
         try:
             new_id = self.project.move_segment(self._current_id, self.spn_start.value(), self.spn_end.value())
             self._current_id = new_id
             self.refresh_table()
+            if self.project.find_item(new_id):
+                self._load_item(new_id)
             self.project_modified.emit()
         except Exception as exc:
             QMessageBox.warning(self, "Move Segment", str(exc))
@@ -553,10 +593,13 @@ class ReviewTab(QWidget):
     def _split_segment(self) -> None:
         if not self.project or not self._current_id:
             return
+        self._stop_playback()
         try:
             left_id, _ = self.project.split_segment(self._current_id, self.spn_split.value())
             self._current_id = left_id
             self.refresh_table()
+            if self.project.find_item(left_id):
+                self._load_item(left_id)
             self.project_modified.emit()
         except Exception as exc:
             QMessageBox.warning(self, "Split Segment", str(exc))
@@ -569,10 +612,13 @@ class ReviewTab(QWidget):
         if idx < 0 or idx + 1 >= len(items):
             QMessageBox.information(self, "Merge Segment", "Select a segment with a following neighbor.")
             return
+        self._stop_playback()
         try:
             new_id = self.project.merge_segments(items[idx]["item_id"], items[idx + 1]["item_id"])
             self._current_id = new_id
             self.refresh_table()
+            if self.project.find_item(new_id):
+                self._load_item(new_id)
             self.project_modified.emit()
         except Exception as exc:
             QMessageBox.warning(self, "Merge Segment", str(exc))

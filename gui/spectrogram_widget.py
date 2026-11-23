@@ -26,6 +26,8 @@ class SpectrogramCanvas(QWidget):
 
         self.t0: float = 0.0
         self.span: float = 60.0
+        self._pixmap_t0: float = 0.0
+        self._pixmap_span: float = 60.0
         self.pixmap: Optional[QPixmap] = None
         self.wave_bins: List[float] = []
         self.sp: List[float] = []
@@ -45,6 +47,8 @@ class SpectrogramCanvas(QWidget):
     def set_data(self, spec_payload: dict, regions: List[dict], selected_region_id: Optional[int] = None) -> None:
         self.t0 = float(spec_payload.get("t0", 0.0))
         self.span = max(1.0, float(spec_payload.get("span", 60.0)))
+        self._pixmap_t0 = self.t0
+        self._pixmap_span = self.span
         img_path = spec_payload.get("img", "")
         self.pixmap = QPixmap(img_path) if img_path else None
         self.wave_bins = list(spec_payload.get("wave_bins", []))
@@ -53,6 +57,11 @@ class SpectrogramCanvas(QWidget):
         self.sg = list(spec_payload.get("sg", []))
         self.regions = list(regions)
         self.selected_region_id = selected_region_id
+        self.update()
+
+    def set_window_start(self, t0: float) -> None:
+        """Update visible timeline start immediately (e.g. while scrubbing scrollbar)."""
+        self.t0 = max(0.0, float(t0))
         self.update()
 
     def set_regions(self, regions: List[dict], selected_region_id: Optional[int] = None) -> None:
@@ -156,7 +165,12 @@ class SpectrogramCanvas(QWidget):
         # 1) Mel Spectrogram or Waveform Fallback
         p.fillRect(spec_rect, QColor("#1E293B"))
         if self.pixmap is not None and not self.pixmap.isNull():
-            p.drawPixmap(spec_rect.toRect(), self.pixmap)
+            px0 = self._t_to_x(self._pixmap_t0, rect)
+            px1 = self._t_to_x(self._pixmap_t0 + self._pixmap_span, rect)
+            p.save()
+            p.setClipRect(spec_rect)
+            p.drawPixmap(QRectF(px0, spec_rect.top(), max(1.0, px1 - px0), spec_rect.height()).toRect(), self.pixmap)
+            p.restore()
         elif self.wave_bins:
             p.setPen(QPen(QColor("#38BDF8"), 1.2))
             mid_y = spec_rect.center().y()

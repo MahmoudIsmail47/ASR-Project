@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QScrollArea,
+    QScrollBar,
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
@@ -48,6 +49,11 @@ class RegionsTab(QWidget):
         self._cursor_timer.setInterval(80)
         self._cursor_timer.timeout.connect(self._update_play_cursor)
         self._play_offset_s = 0.0
+        self._pending_render = False
+        self._scroll_timer = QTimer(self)
+        self._scroll_timer.setSingleShot(True)
+        self._scroll_timer.setInterval(160)
+        self._scroll_timer.timeout.connect(self.render_window)
 
         self._build_ui()
 
@@ -120,6 +126,19 @@ class RegionsTab(QWidget):
         self.canvas.region_selected.connect(self._select_region_by_id)
         self.canvas.time_clicked.connect(lambda t: self.spn_split.setValue(t))
         sc_lay.addWidget(self.canvas)
+
+        tbar_row = QHBoxLayout()
+        tbar_row.setSpacing(8)
+        self.scroll_timeline = QScrollBar(Qt.Horizontal)
+        set_prop(self.scroll_timeline, "timeline", "true")
+        self.scroll_timeline.setEnabled(False)
+        self.scroll_timeline.valueChanged.connect(self._on_timeline_scrolled)
+        self.scroll_timeline.sliderReleased.connect(self._on_timeline_released)
+        self.lbl_timeline_pos = QLabel("0.0s - 60.0s / 0.0s")
+        set_prop(self.lbl_timeline_pos, "muted", "true")
+        tbar_row.addWidget(self.scroll_timeline, 1)
+        tbar_row.addWidget(self.lbl_timeline_pos)
+        sc_lay.addLayout(tbar_row)
         split.addWidget(spec_card)
 
         bottom = QWidget()
@@ -209,11 +228,14 @@ class RegionsTab(QWidget):
 
     def set_project(self, project: Optional[CorpusProject]) -> None:
         self._stop_playback()
+        self._scroll_timer.stop()
+        self._pending_render = False
         self.project = project
         self._selected_region_id = None
         if project is None:
             self.table.setRowCount(0)
             self.canvas.set_data({}, [], None)
+            self._sync_timeline_bar()
             return
         max_dur = max(60.0, project.duration_sec)
         self.spn_t0.setMaximum(max_dur)
@@ -222,6 +244,60 @@ class RegionsTab(QWidget):
         self.spn_add_e.setMaximum(max_dur)
         self.spn_t0.setValue(0.0)
         self._populate_table()
+        self._sync_timeline_bar()
+        self.render_window()
+
+    def refresh_from_project(self) -> None:
+        """Refresh regions table and canvas after Undo/Redo or external updates."""
+        if not self.project:
+            self.set_project(None)
+            return
+        if self._selected_region_id is not None and not any(
+            r["region_id"] == self._selected_region_id for r in self.project.regions
+        ):
+            self._selected_region_id = None
+        self._populate_table()
+        self._sync_timeline_bar()
+
+    def _total_duration_sec(self) -> float:
+        if not self.project:
+            return 0.0
+        if self.project.duration_sec > 0:
+            return float(self.project.duration_sec)
+        return max((r["end"] for r in self.project.regions), default=0.0)
+
+    def _sync_timeline_bar(self) -> None:
+        total = self._total_duration_sec()
+        span = max(5.0, float(self.spn_span.value()))
+        max_t0 = max(0.0, total - span)
+        t0 = min(max(0.0, float(self.spn_t0.value())), max_t0) if total > 0 else 0.0
+        self.scroll_timeline.blockSignals(True)
+        self.scroll_timeline.setEnabled(total > 0 and max_t0 > 0.0)
+        self.scroll_timeline.setMinimum(0)
+        self.scroll_timeline.setMaximum(max(0, int(round(max_t0 * 10))))
+        self.scroll_timeline.setSingleStep(max(10, int(round(span * 1.5))))
+        self.scroll_timeline.setPageStep(max(10, int(round(span * 10))))
+        self.scroll_timeline.setValue(int(round(t0 * 10)))
+        self.scroll_timeline.blockSignals(False)
+        t1 = min(total, t0 + span) if total > 0 else (t0 + span)
+        self.lbl_timeline_pos.setText(f"{t0:.1f}s - {t1:.1f}s / {total:.1f}s")
+
+    def _on_timeline_scrolled(self, val: int) -> None:
+        if not self.project:
+            return
+        t0 = round(val / 10.0, 1)
+        self.spn_t0.blockSignals(True)
+        self.spn_t0.setValue(t0)
+        self.spn_t0.blockSignals(False)
+        self.canvas.set_window_start(t0)
+        total = self._total_duration_sec()
+        span = max(5.0, float(self.spn_span.value()))
+        t1 = min(total, t0 + span) if total > 0 else (t0 + span)
+        self.lbl_timeline_pos.setText(f"{t0:.1f}s - {t1:.1f}s / {total:.1f}s")
+        self._scroll_timer.start()
+
+    def _on_timeline_released(self) -> None:
+        self._scroll_timer.stop()
         self.render_window()
 
     def _populate_table(self) -> None:
@@ -251,9 +327,12 @@ class RegionsTab(QWidget):
         if not self.project:
             return
         if self._spec_worker is not None and self._spec_worker.isRunning():
+            self._pending_render = True
             return
+        self._pending_render = False
         t0 = self.spn_t0.value()
         span = self.spn_span.value()
+        self._sync_timeline_bar()
         out_png = self.project.tmp_dir / "spec_window.png"
         py = env_manager.venv_python()
         self._spec_worker = SpectrogramWorker(
@@ -266,14 +345,26 @@ class RegionsTab(QWidget):
         if not self.project:
             return
         self.canvas.set_data(payload, self.project.regions, self._selected_region_id)
+        if self._pending_render:
+            self._pending_render = False
+            self.render_window()
 
     def _pan(self, factor: float) -> None:
-        step = self.spn_span.value() * factor
-        self.spn_t0.setValue(max(0.0, self.spn_t0.value() + step))
+        total = self._total_duration_sec()
+        span = self.spn_span.value()
+        max_t0 = max(0.0, total - span) if total > 0 else self.spn_t0.maximum()
+        step = span * factor
+        self.spn_t0.setValue(max(0.0, min(max_t0, self.spn_t0.value() + step)))
         self.render_window()
 
     def _zoom(self, scale: float) -> None:
-        self.spn_span.setValue(max(5.0, min(600.0, self.spn_span.value() * scale)))
+        new_span = max(5.0, min(600.0, self.spn_span.value() * scale))
+        self.spn_span.setValue(new_span)
+        total = self._total_duration_sec()
+        if total > 0:
+            max_t0 = max(0.0, total - new_span)
+            if self.spn_t0.value() > max_t0:
+                self.spn_t0.setValue(max_t0)
         self.render_window()
 
     def _on_table_select(self) -> None:
