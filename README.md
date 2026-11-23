@@ -83,9 +83,11 @@ Each processed video writes to `data/<VIDEO_ID>/`:
 - `audio_segments_skipped.csv` — Spans dropped because they were `< 1 s`, had no VAD speech, or fell `< 5 s`.
 - `audio_snr.csv` — Step 5 segment SNR results (`snr_energy_db`, `snr_energy_source`, `snr_wada_db`, `snr_squim_db`, `squim_stoi`, `squim_pesq`, `snr_combined_db`, `snr_label`, `snr_disagree`, `snr_source`).
 - `audio_snr_hist.png` — Step 5 `speech` vs. `mixed` SNR distribution histograms across all 3 methods + combined SNR.
-- `audio_asr.csv` — Step 6 transcripts (`asr_a`, `asr_b`, normalized forms, `wer`, `cer`, `word_diff`, `final_transcript`, `status`, `transcript_source`, `asr_model_a`, `asr_model_b`, `dialect`, `dialect_conf`, `dialect_top2`).
+- `audio_asr.csv` — Step 6a/6b transcripts & dialect tags (`asr_a`, `asr_b`, normalized forms, `wer`, `cer`, `word_diff`, `final_transcript`, `status`, `transcript_source`, `asr_model_a`, `asr_model_b`, `dialect`, `dialect_conf`, `dialect_top2`, `dialect_raw`, `dialect_raw_conf`, `dialect_cluster`).
 - `audio_asr_cache.json` / `audio_dialect_cache.json` — Per-`seg_id` resumable inference caches.
 - `corpus.csv` / `<VIDEO_ID>_corpus_final.csv` — Unified Step 7/8 corpus CSV combining reviewed `speech`/`mixed` segments and `music` regions.
+- `<VIDEO_ID>_transcript.txt` & `<VIDEO_ID>_transcript_timestamped.txt` — Combined full-video transcripts exported sequentially in a single UTF-8 file.
+- `data/corpus_summary_table.csv` — Step 7 multi-video summary table across all processed videos (exportable from the Summary dialog).
 - `audit_log.jsonl` & `session_stats.json` — Append-only human override history (`who`, `when`, `old`, `new`) and review timer minutes for the IEEE report.
 - Helper APIs in `segment.py` for Steps 7–8:
   - `resegment_region(wav, region_id)` updates one edited region without renumbering untouched segments.

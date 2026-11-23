@@ -1,8 +1,9 @@
 # gui/review_tab.py -- Step 8 Human Review, Audio Playback, Overrides & Step 7 Export
 import json
+from pathlib import Path
 from typing import Dict, List, Optional
 from PySide6.QtCore import Qt, QUrl, Signal
-from PySide6.QtGui import QColor, QKeySequence, QShortcut
+from PySide6.QtGui import QColor, QKeySequence, QPixmap, QShortcut
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
     QApplication,
@@ -10,6 +11,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QDoubleSpinBox,
+    QFileDialog,
     QFrame,
     QGridLayout,
     QGroupBox,
@@ -21,6 +23,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSplitter,
+    QTabWidget,
     QTableWidget,
     QTableWidgetItem,
     QTextBrowser,
@@ -37,7 +40,9 @@ from project_state import (
     SEGMENT_LABELS,
     SNR_LABELS,
     assemble_diff_choices,
+    compute_all_videos_summary,
     expand_dialect_name,
+    export_summary_table_csv,
     format_dialect_cell,
     format_dialect_tooltip,
     highlight_word_diffs,
@@ -46,17 +51,31 @@ from project_state import (
 
 
 class SummaryAuditDialog(QDialog):
-    """Display Step 7 video summary table metrics and full human audit trail."""
+    """Display Step 7 multi-video summary table, report histograms, and full human audit trail."""
 
     def __init__(self, project: CorpusProject, parent=None) -> None:
         super().__init__(parent)
-        self.setWindowTitle(f"Video Summary & Audit Log -- {project.video_id}")
-        self.resize(860, 600)
+        self.project = project
+        self._hist_worker: Optional[SubprocessWorker] = None
+        self.setWindowTitle(f"Video Summary, Step 7 Table && Audit Log -- {project.video_id}")
+        self.resize(980, 680)
         lay = QVBoxLayout(self)
 
+        tabs = QTabWidget()
+        lay.addWidget(tabs, 1)
+
+        # Tab 1: Current Video Summary & Audit Trail
+        tab1 = QWidget()
+        t1_lay = QVBoxLayout(tab1)
         stats = project.compute_summary_stats()
+        link_str = stats.get("link") or "-"
+        chan_str = stats.get("channel") or "-"
+        lic_str = stats.get("license") or "-"
+        dom_d = stats.get("dominant_dialect") or "-"
         summary_html = (
             f"<h3>Video Summary: {stats['video_id']}</h3>"
+            f"<p><b>Channel:</b> {chan_str} | <b>License:</b> {lic_str} | "
+            f"<b>Dialect:</b> {dom_d} | <b>Source:</b> {link_str}</p>"
             f"<p><b>Duration:</b> {stats['duration_min']} min | "
             f"<b>Speech:</b> {stats['speech_min']} min | "
             f"<b>Music:</b> {stats['music_min']} min | "
@@ -78,14 +97,16 @@ class SummaryAuditDialog(QDialog):
         lbl = QLabel(summary_html)
         lbl.setWordWrap(True)
         sc_lay.addWidget(lbl)
-        lay.addWidget(summary_card)
+        t1_lay.addWidget(summary_card)
 
         logs = project.read_audit_log()
         tbl = QTableWidget(len(logs), 6)
         tbl.setHorizontalHeaderLabels(["Timestamp", "Annotator", "Target", "Action", "Old", "New"])
         tbl.verticalHeader().setVisible(False)
         tbl.setAlternatingRowColors(True)
-        tbl.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        tbl.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
+        for ci, w in enumerate((155, 95, 175, 155, 160, 180)):
+            tbl.setColumnWidth(ci, w)
         tbl.setEditTriggers(QTableWidget.NoEditTriggers)
         for i, entry in enumerate(reversed(logs)):
             tbl.setRowHeight(i, 28)
@@ -95,12 +116,176 @@ class SummaryAuditDialog(QDialog):
             tbl.setItem(i, 3, QTableWidgetItem(f"{entry.get('action')} ({entry.get('field')})"))
             tbl.setItem(i, 4, QTableWidgetItem(json.dumps(entry.get("old"), ensure_ascii=False)))
             tbl.setItem(i, 5, QTableWidgetItem(json.dumps(entry.get("new"), ensure_ascii=False)))
-        lay.addWidget(tbl, 1)
+        t1_lay.addWidget(tbl, 1)
+        tabs.addTab(tab1, "Current Video && Audit Log")
+
+        # Tab 2: Step 7 Multi-Video Summary Table
+        tab2 = QWidget()
+        t2_lay = QVBoxLayout(tab2)
+        all_rows = compute_all_videos_summary(env_manager.get_app_root() / "data")
+        sum_tbl = QTableWidget(len(all_rows), 14)
+        sum_tbl.setHorizontalHeaderLabels([
+            "Video", "Duration", "Speech", "Music", "Mixed", "Segments",
+            "Mean SNR", "Accepted", "Chosen by Hand", "Difficult",
+            "Edits", "Review min/hr", "Dialect", "License",
+        ])
+        sum_tbl.verticalHeader().setVisible(False)
+        sum_tbl.setAlternatingRowColors(True)
+        sum_tbl.horizontalHeader().setSectionResizeMode(QHeaderView.Interactive)
+        sum_tbl.setEditTriggers(QTableWidget.NoEditTriggers)
+        for i, st in enumerate(all_rows):
+            sum_tbl.setRowHeight(i, 28)
+            vals = [
+                str(st["video_id"]),
+                f"{st['duration_min']} min",
+                f"{st['speech_min']} min",
+                f"{st['music_min']} min",
+                f"{st['mixed_min']} min",
+                str(st["total_segments"]),
+                f"{st['mean_snr_db']} dB",
+                f"{st['accepted_auto_pct']}%",
+                f"{st['chosen_by_hand_pct']}%",
+                f"{st['difficult_pct']}%",
+                str(st["human_changes_count"]),
+                f"{st['review_min_per_hour']}",
+                str(st.get("dominant_dialect") or "-"),
+                str(st.get("license") or "-"),
+            ]
+            for j, val in enumerate(vals):
+                sum_tbl.setItem(i, j, QTableWidgetItem(val))
+        t2_lay.addWidget(sum_tbl, 1)
+
+        s2_row = QHBoxLayout()
+        self.btn_export_summary = QPushButton("Export Step 7 Summary CSV")
+        set_prop(self.btn_export_summary, "variant", "primary")
+        self.btn_export_summary.clicked.connect(self._export_summary_csv)
+        s2_row.addWidget(self.btn_export_summary)
+        s2_row.addStretch(1)
+        t2_lay.addLayout(s2_row)
+        tabs.addTab(tab2, "All Videos Summary (Step 7)")
+
+        # Tab 3: Report Histograms
+        tab3 = QWidget()
+        t3_lay = QVBoxLayout(tab3)
+        h_top = QHBoxLayout()
+        self.btn_gen_hists = QPushButton("Generate Segment-Length && SNR Histograms (.png)")
+        set_prop(self.btn_gen_hists, "variant", "primary")
+        self.btn_gen_hists.clicked.connect(self._generate_histograms)
+        self.lbl_hist_status = QLabel("Histograms saved inside the video folder for your IEEE report.")
+        set_prop(self.lbl_hist_status, "muted", "true")
+        h_top.addWidget(self.btn_gen_hists)
+        h_top.addWidget(self.lbl_hist_status, 1)
+        t3_lay.addLayout(h_top)
+
+        h_imgs = QHBoxLayout()
+        self.lbl_seg_hist = QLabel("No segment-length histogram generated yet.")
+        self.lbl_snr_hist = QLabel("No SNR histogram generated yet.")
+        for hl in (self.lbl_seg_hist, self.lbl_snr_hist):
+            hl.setAlignment(Qt.AlignCenter)
+            hl.setMinimumSize(380, 260)
+            hl.setFrameShape(QFrame.StyledPanel)
+        h_imgs.addWidget(self.lbl_seg_hist, 1)
+        h_imgs.addWidget(self.lbl_snr_hist, 1)
+        t3_lay.addLayout(h_imgs, 1)
+        tabs.addTab(tab3, "Report Histograms")
+        self._load_existing_histograms()
 
         btn_close = QPushButton("Close")
         btn_close.clicked.connect(self.accept)
         lay.addWidget(btn_close, alignment=Qt.AlignRight)
         apply_pointer_cursors(self)
+
+    def _export_summary_csv(self) -> None:
+        data_root = env_manager.get_app_root() / "data"
+        res = export_summary_table_csv(data_root)
+        QMessageBox.information(
+            self,
+            "Step 7 Summary Exported",
+            f"Exported {res['video_count']} video(s) to:\n{res['csv_path']}",
+        )
+
+    def _load_existing_histograms(self) -> None:
+        vdir = self.project.video_dir
+        vid = self.project.video_id
+        seg_png = vdir / f"{vid}_seg_hist.png"
+        if not seg_png.is_file() and (vdir / "audio_seg_hist.png").is_file():
+            seg_png = vdir / "audio_seg_hist.png"
+        snr_png = vdir / f"{vid}_snr_hist.png"
+        if not snr_png.is_file() and (vdir / "audio_snr_hist.png").is_file():
+            snr_png = vdir / "audio_snr_hist.png"
+
+        if seg_png.is_file():
+            pm = QPixmap(str(seg_png))
+            if not pm.isNull():
+                self.lbl_seg_hist.setPixmap(pm.scaled(440, 320, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        if snr_png.is_file():
+            pm2 = QPixmap(str(snr_png))
+            if not pm2.isNull():
+                self.lbl_snr_hist.setPixmap(pm2.scaled(440, 320, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+
+    def _generate_histograms(self) -> None:
+        py = env_manager.venv_python()
+        if not py.is_file():
+            QMessageBox.warning(self, "Setup Required", "Install .venv dependencies in Setup tab first.")
+            return
+        if self._hist_worker is not None and self._hist_worker.isRunning():
+            return
+        self.project.save()
+        vdir = self.project.video_dir
+        vid = self.project.video_id
+        seg_png = vdir / f"{vid}_seg_hist.png"
+        snr_png = vdir / f"{vid}_snr_hist.png"
+        code = (
+            "import json\n"
+            "import numpy as np\n"
+            "import pandas as pd\n"
+            "import matplotlib\n"
+            "matplotlib.use('Agg')\n"
+            "import matplotlib.pyplot as plt\n"
+            f"df = pd.read_csv({json.dumps(str(self.project.corpus_csv))})\n"
+            "sp = df[df['label'].isin(['speech', 'mixed'])]\n"
+            "durs = pd.to_numeric(sp['duration'], errors='coerce').dropna().to_numpy()\n"
+            "fig, ax = plt.subplots(figsize=(6, 4))\n"
+            "if len(durs) > 0:\n"
+            "    ax.hist(durs, bins=np.arange(max(0.0, durs.min() - 0.5), max(15.6, durs.max() + 0.6), 0.5), edgecolor='#0F172A', color='#3B82F6')\n"
+            f"ax.set_title({json.dumps(f'{vid}: Segment Length Distribution (n=')}" + " + str(len(durs)) + ')')\n"
+            "ax.set_xlabel('Duration (s)'); ax.set_ylabel('Segments'); ax.grid(alpha=0.25)\n"
+            "fig.tight_layout()\n"
+            f"fig.savefig({json.dumps(str(seg_png))}, dpi=150)\n"
+            "plt.close(fig)\n"
+            "snrs = pd.to_numeric(sp['snr_combined_db'], errors='coerce').dropna().to_numpy()\n"
+            "fig2, ax2 = plt.subplots(figsize=(6, 4))\n"
+            "if len(snrs) > 0:\n"
+            "    ax2.hist(snrs, bins=20, edgecolor='#0F172A', color='#22C55E')\n"
+            "    ax2.axvline(20.0, color='#EF4444', ls='--', lw=1.5, label='20 dB threshold')\n"
+            "    ax2.legend()\n"
+            f"ax2.set_title({json.dumps(f'{vid}: Combined SNR Distribution (n=')}" + " + str(len(snrs)) + ')')\n"
+            "ax2.set_xlabel('SNR (dB)'); ax2.set_ylabel('Segments'); ax2.grid(alpha=0.25)\n"
+            "fig2.tight_layout()\n"
+            f"fig2.savefig({json.dumps(str(snr_png))}, dpi=150)\n"
+            "plt.close(fig2)\n"
+            f"print('SAVED_HISTS', {json.dumps(str(seg_png))}, {json.dumps(str(snr_png))})\n"
+        )
+        self.btn_gen_hists.setEnabled(False)
+        self.lbl_hist_status.setText("Generating segment-length and SNR histograms...")
+        self._hist_worker = SubprocessWorker(
+            commands=[[str(py), "-c", code]],
+            cwd=str(env_manager.get_script_root()),
+            env=env_manager.build_pipeline_env(),
+            parent=self,
+        )
+
+        def _done(ok: bool, msg: str) -> None:
+            self.btn_gen_hists.setEnabled(True)
+            if ok:
+                self.lbl_hist_status.setText(f"Saved: {seg_png.name} and {snr_png.name}")
+                self._load_existing_histograms()
+            else:
+                self.lbl_hist_status.setText("Histogram generation failed.")
+                QMessageBox.warning(self, "Histogram Error", msg)
+
+        self._hist_worker.finished_ok.connect(_done)
+        self._hist_worker.start()
 
 
 class ReviewTab(QWidget):
@@ -308,6 +493,16 @@ class ReviewTab(QWidget):
         set_prop(self.lbl_dialect_detail, "muted", "true")
         self.lbl_dialect_detail.setWordWrap(True)
         meta_lay.addWidget(self.lbl_dialect_detail, 4, 0, 1, 5)
+
+        meta_lay.addWidget(QLabel("Error / Edit Note:"), 5, 0)
+        note_row = QHBoxLayout()
+        self.txt_note = QLineEdit()
+        self.txt_note.setPlaceholderText("Optional note / error reason for report...")
+        self.btn_save_note = QPushButton("Save Note")
+        self.btn_save_note.clicked.connect(self._save_note)
+        note_row.addWidget(self.txt_note, 1)
+        note_row.addWidget(self.btn_save_note)
+        meta_lay.addLayout(note_row, 5, 1, 1, 4)
         rlay.addWidget(meta_box)
 
         # Dual ASR Comparison & Arabic Transcript Editor
@@ -416,12 +611,15 @@ class ReviewTab(QWidget):
         bot = QHBoxLayout()
         self.btn_save_proj = QPushButton("Save Progress (Ctrl+S)")
         self.btn_summary = QPushButton("Summary && Audit Log")
+        self.btn_export_transcript = QPushButton("Export Full Transcript (.txt)")
+        self.btn_export_transcript.setToolTip("Combine all speech/mixed transcripts in order into a single UTF-8 .txt file.")
         self.btn_export = QPushButton("Export Final CSV && .txt Files")
         set_prop(self.btn_export, "variant", "primary")
         self.btn_save_proj.clicked.connect(self._save_project)
         self.btn_summary.clicked.connect(self._show_summary)
+        self.btn_export_transcript.clicked.connect(self._export_combined_transcript)
         self.btn_export.clicked.connect(self._export_all)
-        for b in (self.btn_save_proj, self.btn_summary, self.btn_export):
+        for b in (self.btn_save_proj, self.btn_summary, self.btn_export_transcript, self.btn_export):
             bot.addWidget(b)
         rlay.addLayout(bot)
 
@@ -616,6 +814,7 @@ class ReviewTab(QWidget):
         else:
             self.lbl_dialect_detail.setText("Dialect details: -")
         self.lbl_dialect_detail.setToolTip(d_tip)
+        self.txt_note.setText(str(it.get("edit_notes", "")))
 
         self.lbl_snr_detail.setText(
             f"SNR: Energy={it.get('snr_energy_db', '-')}, WADA={it.get('snr_wada_db', '-')}, "
@@ -850,6 +1049,13 @@ class ReviewTab(QWidget):
         self.refresh_table()
         self.project_modified.emit()
 
+    def _save_note(self) -> None:
+        if not self.project or not self._current_id:
+            return
+        self.project.set_edit_note(self._current_id, self.txt_note.text())
+        self.refresh_table()
+        self.project_modified.emit()
+
     def _choose(self, mode: str) -> None:
         if not self.project or not self._current_id:
             return
@@ -965,6 +1171,44 @@ class ReviewTab(QWidget):
             return
         SummaryAuditDialog(self.project, parent=self).exec()
 
+    def _export_combined_transcript(self) -> None:
+        if not self.project:
+            return
+        sp_items = [it for it in self.project.items if it.get("label") not in ("music", "silence")]
+        n_final = sum(1 for it in sp_items if str(it.get("final_transcript") or "").strip())
+        fallback = False
+        if len(sp_items) > n_final:
+            ans = QMessageBox.question(
+                self,
+                "Unreviewed Segments Found",
+                f"{n_final} of {len(sp_items)} speech/mixed segments have a finalized transcript.\n"
+                "Include unreviewed segments using ASR-A as fallback?",
+                QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel,
+            )
+            if ans == QMessageBox.Cancel:
+                return
+            fallback = ans == QMessageBox.Yes
+
+        default_path = str(self.project.video_dir / f"{self.project.video_id}_transcript.txt")
+        chosen, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export Combined Transcript",
+            default_path,
+            "Text Files (*.txt);;All Files (*)",
+        )
+        if not chosen:
+            return
+        res = self.project.export_combined_transcript(
+            out_path=Path(chosen),
+            include_timestamps=False,
+            fallback_to_asr_a=fallback,
+        )
+        QMessageBox.information(
+            self,
+            "Transcript Exported",
+            f"Combined transcript ({res['segment_count']} segment(s)) written to:\n{res['path']}",
+        )
+
     def _export_all(self) -> None:
         if not self.project:
             return
@@ -974,5 +1218,8 @@ class ReviewTab(QWidget):
             self,
             "Export Complete",
             f"Final Corpus CSV:\n{res['csv_path']}\n\n"
-            f"Exported {res['txt_count']} matching .txt files beside segment .wav files.",
+            f"Segment .txt files: {res['txt_count']} beside segment .wav files.\n"
+            f"Combined transcript ({res['combined_segment_count']} segments):\n"
+            f"{res['combined_transcript_path']}\n"
+            f"Timestamped transcript:\n{res['timestamped_transcript_path']}",
         )

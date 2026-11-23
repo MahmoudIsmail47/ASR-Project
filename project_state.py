@@ -1463,6 +1463,19 @@ class CorpusProject:
         it["edited_by"] = self.annotator
         self._log_change("segment", item_id, "override_dialect", "dialect", old, clean_d)
 
+    def set_edit_note(self, item_id: str, note: str) -> None:
+        it = self.find_item(item_id)
+        if not it:
+            raise KeyError(f"Segment {item_id} not found")
+        old = str(it.get("edit_notes") or "")
+        clean_n = (note or "").strip()
+        if old == clean_n:
+            return
+        self._push_undo("Edit note")
+        it["edit_notes"] = clean_n
+        it["edited_by"] = self.annotator
+        self._log_change("segment", item_id, "edit_note", "edit_notes", old, clean_n)
+
     def update_segment_metrics(self, item_id: str, metrics: dict) -> None:
         it = self.find_item(item_id)
         if not it:
@@ -1539,8 +1552,18 @@ class CorpusProject:
         audit_count = len(self.read_audit_log())
         review_min = self.review_seconds / 60.0
         audio_hours = max(dur_min / 60.0, 1e-6)
+        d_counts: Dict[str, int] = {}
+        for it in sp_items:
+            dc = str(it.get("dialect") or "").strip()
+            if dc and dc != "UNK":
+                d_counts[dc] = d_counts.get(dc, 0) + 1
+        dominant_dialect = max(d_counts.items(), key=lambda kv: kv[1])[0] if d_counts else ""
         return {
             "video_id": self.video_id,
+            "title": str(self.meta.get("title") or ""),
+            "link": str(self.meta.get("link") or self.meta.get("source_url") or self.meta.get("source_local_path") or ""),
+            "channel": str(self.meta.get("channel") or ""),
+            "license": str(self.meta.get("license") or ""),
             "duration_min": round(dur_min, 1),
             "speech_min": round(sp_min, 1),
             "music_min": round(mu_min, 1),
@@ -1558,10 +1581,46 @@ class CorpusProject:
             "human_changes_count": audit_count,
             "review_minutes": round(review_min, 1),
             "review_min_per_hour": round(review_min / audio_hours, 1) if dur_min > 0 else 0.0,
+            "dominant_dialect": dominant_dialect,
         }
 
+    def export_combined_transcript(
+        self,
+        out_path: Optional[Path] = None,
+        include_timestamps: bool = False,
+        fallback_to_asr_a: bool = False,
+    ) -> dict:
+        """Write all speech/mixed transcripts sequentially into one UTF-8 text file."""
+        self.video_dir.mkdir(parents=True, exist_ok=True)
+        suffix = "_transcript_timestamped.txt" if include_timestamps else "_transcript.txt"
+        dst = Path(out_path) if out_path else (self.video_dir / f"{self.video_id}{suffix}")
+
+        def _fmt_ts(sec: float) -> str:
+            tot = max(0, int(round(sec)))
+            h, rem = divmod(tot, 3600)
+            m, s = divmod(rem, 60)
+            return f"{h:d}:{m:02d}:{s:02d}" if h > 0 else f"{m:02d}:{s:02d}"
+
+        lines: List[str] = []
+        for it in sorted(self.items, key=lambda r: r["start"]):
+            if it.get("label") in ("music", "silence"):
+                continue
+            txt = str(it.get("final_transcript") or "").strip()
+            if not txt and fallback_to_asr_a:
+                txt = str(it.get("asr_a") or "").strip()
+            if not txt:
+                continue
+            if include_timestamps:
+                lines.append(f"[{_fmt_ts(float(it['start']))} - {_fmt_ts(float(it['end']))}] {txt}")
+            else:
+                lines.append(txt)
+
+        content = ("\n".join(lines) + "\n") if lines else ""
+        dst.write_text(content, encoding="utf-8")
+        return {"path": str(dst), "segment_count": len(lines), "char_count": len(content)}
+
     def export_final_deliverables(self, out_csv: Optional[Path] = None) -> dict:
-        """Save state, write Step 7 final CSV, and emit <seg_id>.txt per accepted WAV."""
+        """Save state, write Step 7 final CSV, per-segment .txt files, and combined transcript .txt files."""
         self.save()
         csv_path = Path(out_csv) if out_csv else (self.video_dir / f"{self.video_id}_corpus_final.csv")
         _write_csv_dicts(csv_path, self.items, CORPUS_COLS)
@@ -1574,9 +1633,15 @@ class CorpusProject:
                 txt_path.write_text(str(it["final_transcript"]).strip() + "\n", encoding="utf-8")
                 txt_written += 1
 
+        plain_res = self.export_combined_transcript(include_timestamps=False, fallback_to_asr_a=False)
+        ts_res = self.export_combined_transcript(include_timestamps=True, fallback_to_asr_a=False)
+
         return {
             "csv_path": str(csv_path),
             "txt_count": txt_written,
+            "combined_transcript_path": plain_res["path"],
+            "timestamped_transcript_path": ts_res["path"],
+            "combined_segment_count": plain_res["segment_count"],
             "stats": self.compute_summary_stats(),
         }
 
@@ -1619,3 +1684,41 @@ class CorpusProject:
             6: st["asr_count"] > 0 or self.asr_csv.is_file(),
             7: st["dialect_count"] > 0 or self.dialect_csv.is_file(),
         }
+
+
+SUMMARY_TABLE_COLS = [
+    "video_id", "title", "link", "channel", "license",
+    "duration_min", "speech_min", "music_min", "mixed_min", "silence_min",
+    "total_segments", "mean_snr_db",
+    "accepted_auto_count", "accepted_auto_pct",
+    "chosen_by_hand_count", "chosen_by_hand_pct",
+    "difficult_count", "difficult_pct",
+    "needs_review_count", "human_changes_count",
+    "review_minutes", "review_min_per_hour",
+    "dominant_dialect",
+]
+
+
+def compute_all_videos_summary(data_root: Path = Path("data")) -> List[dict]:
+    """Aggregate Step 7 summary metrics across every video folder under data_root."""
+    rows: List[dict] = []
+    for vdir in discover_videos(Path(data_root)):
+        try:
+            proj = CorpusProject(vdir)
+            rows.append(proj.compute_summary_stats())
+        except Exception:
+            continue
+    return rows
+
+
+def export_summary_table_csv(
+    data_root: Path = Path("data"),
+    out_csv: Optional[Path] = None,
+) -> dict:
+    """Write the Step 7 multi-video summary table CSV across all processed videos."""
+    root = Path(data_root)
+    root.mkdir(parents=True, exist_ok=True)
+    dst = Path(out_csv) if out_csv else (root / "corpus_summary_table.csv")
+    rows = compute_all_videos_summary(root)
+    _write_csv_dicts(dst, rows, SUMMARY_TABLE_COLS)
+    return {"csv_path": str(dst), "video_count": len(rows), "rows": rows}
