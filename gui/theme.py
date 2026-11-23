@@ -487,9 +487,9 @@ def set_prop(widget, name: str, value: str) -> None:
 
 def apply_pointer_cursors(root) -> None:
     """Assign a pointing-hand cursor to every clickable control under root."""
-    clickable_types = (QPushButton, QCheckBox, QRadioButton, QComboBox, QTabBar)
-    for w in root.findChildren(clickable_types):
-        w.setCursor(Qt.PointingHandCursor)
+    for cls in (QPushButton, QCheckBox, QRadioButton, QComboBox, QTabBar):
+        for w in root.findChildren(cls):
+            w.setCursor(Qt.PointingHandCursor)
 
 
 def apply_theme(app) -> None:
