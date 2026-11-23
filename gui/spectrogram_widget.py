@@ -30,6 +30,12 @@ class SpectrogramCanvas(QWidget):
         self.span: float = 60.0
         self._pixmap_t0: float = 0.0
         self._pixmap_span: float = 60.0
+        self._img_span: float = 60.0
+        self._scores_span: float = 60.0
+        self._thr_sp: float = 0.40
+        self._thr_mu: float = 0.40
+        self._thr_sp_mixed: float = 0.25
+        self._thr_sing: float = 0.30
         self.pixmap: Optional[QPixmap] = None
         self.wave_bins: List[float] = []
         self.sp: List[float] = []
@@ -46,11 +52,21 @@ class SpectrogramCanvas(QWidget):
         self._drag_border: Optional[Tuple[int, int, float, float]] = None  # (left_id, right_id, min_t, max_t)
         self._drag_t: Optional[float] = None
 
+    def set_thresholds(self, t_sp: float, t_mu: float, t_sp_mixed: float, t_sing: float) -> None:
+        """Update live threshold guide lines drawn on the probability track."""
+        self._thr_sp = float(t_sp)
+        self._thr_mu = float(t_mu)
+        self._thr_sp_mixed = float(t_sp_mixed)
+        self._thr_sing = float(t_sing)
+        self.update()
+
     def set_data(self, spec_payload: dict, regions: List[dict], selected_region_id: Optional[int] = None) -> None:
         self.t0 = float(spec_payload.get("t0", 0.0))
         self.span = max(1.0, float(spec_payload.get("span", 60.0)))
         self._pixmap_t0 = self.t0
         self._pixmap_span = self.span
+        self._img_span = max(0.05, float(spec_payload.get("img_span") or self.span))
+        self._scores_span = max(0.05, float(spec_payload.get("scores_span") or self.span))
         img_path = spec_payload.get("img", "")
         self.pixmap = QPixmap(img_path) if img_path else None
         self.wave_bins = list(spec_payload.get("wave_bins", []))
@@ -179,7 +195,7 @@ class SpectrogramCanvas(QWidget):
         p.fillRect(spec_rect, QColor("#1E293B"))
         if self.pixmap is not None and not self.pixmap.isNull():
             px0 = self._t_to_x(self._pixmap_t0, rect)
-            px1 = self._t_to_x(self._pixmap_t0 + self._pixmap_span, rect)
+            px1 = self._t_to_x(self._pixmap_t0 + self._img_span, rect)
             p.save()
             p.setClipRect(spec_rect)
             p.drawPixmap(QRectF(px0, spec_rect.top(), max(1.0, px1 - px0), spec_rect.height()).toRect(), self.pixmap)
@@ -205,11 +221,17 @@ class SpectrogramCanvas(QWidget):
         p.drawText(QRectF(2, spec_rect.top(), self._pad_l - 6, 14), Qt.AlignRight, "8 kHz")
         p.drawText(QRectF(2, spec_rect.bottom() - 14, self._pad_l - 6, 14), Qt.AlignRight, "0 Hz")
 
-        # 2) PANNs Probabilities Track
+        # 2) PANNs Probabilities Track + live threshold guide lines
         p.fillRect(prob_rect, QColor("#0B1120"))
-        p.setPen(QPen(QColor("#475569"), 0.8, Qt.DashLine))
-        thr_y = prob_rect.bottom() - 0.4 * prob_rect.height()
-        p.drawLine(QPointF(prob_rect.left(), thr_y), QPointF(prob_rect.right(), thr_y))
+        for thr_val, tcol, tstyle in (
+            (self._thr_sp, QColor("#64748B"), Qt.DashLine),
+            (self._thr_mu, QColor("#9A3412"), Qt.DashLine),
+            (self._thr_sp_mixed, QColor("#38BDF8"), Qt.DotLine),
+            (self._thr_sing, QColor("#22C55E"), Qt.DotLine),
+        ):
+            ty = prob_rect.bottom() - max(0.0, min(1.0, thr_val)) * prob_rect.height()
+            p.setPen(QPen(tcol, 0.9, tstyle))
+            p.drawLine(QPointF(prob_rect.left(), ty), QPointF(prob_rect.right(), ty))
         p.setPen(QColor("#94A3B8"))
         p.drawText(QRectF(2, prob_rect.top(), self._pad_l - 6, 14), Qt.AlignRight, "1.0")
         p.drawText(QRectF(2, prob_rect.bottom() - 14, self._pad_l - 6, 14), Qt.AlignRight, "P")
@@ -225,7 +247,7 @@ class SpectrogramCanvas(QWidget):
                 poly = QPolygonF()
                 ns = len(series)
                 for i, v in enumerate(series):
-                    pt = self._pixmap_t0 + (i / (ns - 1)) * self._pixmap_span
+                    pt = self._pixmap_t0 + (i / (ns - 1)) * self._scores_span
                     px = self._t_to_x(pt, rect)
                     py = prob_rect.bottom() - max(0.0, min(1.0, v)) * prob_rect.height()
                     poly.append(QPointF(px, py))

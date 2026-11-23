@@ -806,6 +806,44 @@ def _write_csv_dicts(path: Path, rows: List[dict], cols: List[str]) -> None:
             writer.writerow({c: r.get(c, "") for c in cols})
 
 
+def compute_region_window_start(
+    reg_start: float,
+    reg_end: float,
+    cur_t0: float,
+    span: float,
+    total_dur: float,
+    force_frame: bool = False,
+) -> float:
+    """Compute a clamped spectrogram window start time that cleanly frames [reg_start, reg_end]."""
+    sp = max(1.0, float(span))
+    tot = max(0.0, float(total_dur))
+    rs = max(0.0, float(reg_start))
+    re_t = max(rs, float(reg_end))
+    cur = max(0.0, float(cur_t0))
+    max_t0 = max(0.0, tot - sp) if tot > 0.0 else rs
+
+    if not force_frame:
+        # Clicking directly inside the visible canvas should never yank the window back
+        if re_t > cur + 0.05 and rs < cur + sp - 0.05:
+            return round(max(0.0, min(max_t0, cur)), 1)
+    else:
+        dur = re_t - rs
+        if dur <= sp:
+            if cur <= rs + 0.05 and re_t <= cur + sp - 0.05:
+                return round(max(0.0, min(max_t0, cur)), 1)
+        else:
+            if cur - 1.0 <= rs <= cur + sp * 0.5:
+                return round(max(0.0, min(max_t0, cur)), 1)
+
+    dur = re_t - rs
+    if dur <= sp * 0.85:
+        pad = min(5.0, (sp - dur) * 0.35)
+    else:
+        pad = min(5.0, sp * 0.10)
+    target = rs - pad
+    return round(max(0.0, min(max_t0, target)), 1)
+
+
 class CorpusProject:
     """In-memory project state for Step 3 regions, Step 8 segment overrides, and audit logs."""
 
@@ -1207,6 +1245,15 @@ class CorpusProject:
         self.regions.sort(key=lambda r: r["start"])
         self._log_change("region", new_id, "add", "region", None, reg)
         return new_id
+
+    def replace_regions(self, new_regions: List[dict], action_label: str = "Re-classify regions") -> None:
+        """Replace Step 3 regions wholesale with full Undo/Redo support and audit logging."""
+        old_count = len(self.regions)
+        self._push_undo(action_label)
+        self.regions = [self._normalize_region(r) for r in new_regions]
+        self.regions.sort(key=lambda r: r["start"])
+        self._log_change("region", "all", "reclassify", "regions", old_count, len(self.regions))
+        self.dirty = True
 
     # ------------------------------------------------------------------
     # Step 8 Segment Operations

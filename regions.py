@@ -17,10 +17,12 @@ FPS = 100  # 10 ms frames
 PARAMS = dict(
     t_sp=0.40,
     t_mu=0.40,
+    t_sp_mixed=0.25,    # lower speech bar when music is active (background music depresses PANNs Speech)
     t_sp_low=0.20,
     t_mu_low=0.20,
-    t_sing=0.45,
-    sil_db=None,       # None -> adaptive threshold from 95th energy percentile
+    t_sing=0.30,        # Singing guard: keep vocals/singing as music, not mixed
+    vad_mixed_boost=0.55,  # rescue talking-over-music when VAD is confident and PANNs sp >= 0.5*t_sp_mixed
+    sil_db=None,        # None -> adaptive threshold from 95th energy percentile
     sil_drop_db=35.0,
     sil_db_min=-65.0,
     sil_db_max=-35.0,
@@ -178,14 +180,23 @@ def classify_frames(
 
     # Singing often activates PANNs Speech+Music together; treat strong singing as music, not mixed
     is_sing = (sg_s >= p["t_sing"]) & ((mu_s >= p["t_mu"] * 0.5) | (sg_s >= sp_s))
+    t_sp_mixed = float(p.get("t_sp_mixed", p["t_sp"]))
+    vad_mixed_boost = float(p.get("vad_mixed_boost", 0.55))
     if vad_s is not None:
         eff_sp = np.where((mu_s < p["t_mu"]) & (~is_sing), np.maximum(sp_s, 0.8 * vad_s), sp_s)
+        # Background music depresses PANNs Speech; rescue with Silero VAD only when Speech > 0.5*t_sp_mixed
+        eff_sp = np.where(
+            (mu_s >= p["t_mu"]) & (~is_sing) & (sp_s >= 0.5 * t_sp_mixed),
+            np.maximum(eff_sp, vad_mixed_boost * vad_s),
+            eff_sp,
+        )
     else:
         eff_sp = sp_s
 
     ids = np.zeros(n, dtype=int)
     is_sil_energy = db_s < sil_thr
-    is_sp = (eff_sp >= p["t_sp"]) & (~is_sing) & (~is_sil_energy)
+    sp_thr = np.where(mu_s >= p["t_mu"], t_sp_mixed, p["t_sp"])
+    is_sp = (eff_sp >= sp_thr) & (~is_sing) & (~is_sil_energy)
     is_mu = ((mu_s >= p["t_mu"]) | is_sing) & (~is_sil_energy)
 
     ids[is_sp & (~is_mu)] = 1  # speech
@@ -336,5 +347,21 @@ if __name__ == "__main__":
     ap.add_argument("wav", help="Path to 16 kHz mono WAV")
     ap.add_argument("device", nargs="?", default=None, help="cuda or cpu (auto-detected if omitted)")
     ap.add_argument("--force", action="store_true", help="Recompute scores even if cache exists")
+    ap.add_argument("--t-sp", type=float, default=None, help="Speech probability threshold")
+    ap.add_argument("--t-mu", type=float, default=None, help="Music probability threshold")
+    ap.add_argument("--t-sp-mixed", type=float, default=None, help="Speech threshold during background music")
+    ap.add_argument("--t-sing", type=float, default=None, help="Singing probability guard threshold")
+    ap.add_argument("--min-dur", type=float, default=None, help="Minimum region duration (s)")
     args = ap.parse_args()
-    run(args.wav, device=args.device, force=args.force)
+    cli_params = {}
+    if args.t_sp is not None:
+        cli_params["t_sp"] = args.t_sp
+    if args.t_mu is not None:
+        cli_params["t_mu"] = args.t_mu
+    if args.t_sp_mixed is not None:
+        cli_params["t_sp_mixed"] = args.t_sp_mixed
+    if args.t_sing is not None:
+        cli_params["t_sing"] = args.t_sing
+    if args.min_dur is not None:
+        cli_params["min_dur"] = args.min_dur
+    run(args.wav, device=args.device, force=args.force, params=cli_params or None)

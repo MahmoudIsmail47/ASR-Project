@@ -1,12 +1,15 @@
 # gui/regions_tab.py -- Step 3 Interactive Mel Spectrogram & Draggable Region Border Editor
+import csv
 import json
 from typing import Optional
 from PySide6.QtCore import Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
     QComboBox,
     QDoubleSpinBox,
     QFrame,
+    QGridLayout,
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
@@ -26,7 +29,7 @@ import env_manager
 from gui.spectrogram_widget import SpectrogramCanvas
 from gui.theme import set_prop
 from gui.workers import SpectrogramWorker, SubprocessWorker, shutdown_spectrogram_servers
-from project_state import CorpusProject, REGION_LABELS
+from project_state import CorpusProject, REGION_LABELS, compute_region_window_start
 
 
 class RegionsTab(QWidget):
@@ -39,6 +42,7 @@ class RegionsTab(QWidget):
         self.project: Optional[CorpusProject] = None
         self._spec_worker: Optional[SpectrogramWorker] = None
         self._reseg_worker: Optional[SubprocessWorker] = None
+        self._reclass_worker: Optional[SubprocessWorker] = None
         self._selected_region_id: Optional[int] = None
         self._preview_idx = 0
 
@@ -75,6 +79,7 @@ class RegionsTab(QWidget):
         self.spn_t0.setRange(0.0, 86400.0)
         self.spn_t0.setDecimals(1)
         self.spn_t0.setSingleStep(10.0)
+        self.spn_t0.editingFinished.connect(self.render_window)
         nav.addWidget(self.spn_t0)
 
         nav.addWidget(QLabel("Span (s):"))
@@ -83,11 +88,18 @@ class RegionsTab(QWidget):
         self.spn_span.setDecimals(0)
         self.spn_span.setValue(60.0)
         self.spn_span.setSingleStep(15.0)
+        self.spn_span.editingFinished.connect(self.render_window)
         nav.addWidget(self.spn_span)
 
         self.btn_render = QPushButton("Load Window")
-        self.btn_prev = QPushButton("<< Prev")
-        self.btn_next = QPushButton("Next >>")
+        self.btn_prev_reg = QPushButton("<< Prev Region")
+        self.btn_next_reg = QPushButton("Next Region >>")
+        self.btn_prev_reg.setToolTip("Jump to previous region and frame it in the spectrogram (Alt+Left)")
+        self.btn_next_reg.setToolTip("Jump to next region and frame it in the spectrogram (Alt+Right)")
+        self.btn_pan_left = QPushButton("< Pan")
+        self.btn_pan_right = QPushButton("Pan >")
+        self.btn_pan_left.setToolTip("Pan spectrogram window earlier by 75%")
+        self.btn_pan_right.setToolTip("Pan spectrogram window later by 75%")
         self.btn_zoom_in = QPushButton("Zoom In")
         self.btn_zoom_out = QPushButton("Zoom Out")
         self.btn_play_reg = QPushButton("Play Selected Region")
@@ -95,15 +107,25 @@ class RegionsTab(QWidget):
         self.btn_stop = QPushButton("Stop")
 
         self.btn_render.clicked.connect(self.render_window)
-        self.btn_prev.clicked.connect(lambda: self._pan(-0.75))
-        self.btn_next.clicked.connect(lambda: self._pan(0.75))
+        self.btn_prev_reg.clicked.connect(lambda: self._step_region(-1))
+        self.btn_next_reg.clicked.connect(lambda: self._step_region(1))
+        self.btn_pan_left.clicked.connect(lambda: self._pan(-0.75))
+        self.btn_pan_right.clicked.connect(lambda: self._pan(0.75))
         self.btn_zoom_in.clicked.connect(lambda: self._zoom(0.5))
         self.btn_zoom_out.clicked.connect(lambda: self._zoom(2.0))
         self.btn_play_reg.clicked.connect(self._play_selected_region)
         self.btn_stop.clicked.connect(self._stop_playback)
 
+        sc_prev = QShortcut(QKeySequence("Alt+Left"), self)
+        sc_prev.setContext(Qt.WidgetWithChildrenShortcut)
+        sc_prev.activated.connect(lambda: self._step_region(-1))
+        sc_next = QShortcut(QKeySequence("Alt+Right"), self)
+        sc_next.setContext(Qt.WidgetWithChildrenShortcut)
+        sc_next.activated.connect(lambda: self._step_region(1))
+
         for b in (
-            self.btn_render, self.btn_prev, self.btn_next,
+            self.btn_render, self.btn_prev_reg, self.btn_next_reg,
+            self.btn_pan_left, self.btn_pan_right,
             self.btn_zoom_in, self.btn_zoom_out, self.btn_play_reg, self.btn_stop,
         ):
             nav.addWidget(b)
@@ -217,6 +239,62 @@ class RegionsTab(QWidget):
         set_prop(self.btn_resegment, "variant", "primary")
         self.btn_resegment.clicked.connect(self._resegment_selected)
         ed_lay.addWidget(self.btn_resegment)
+
+        # Threshold Tuning Panel (Instant Re-classify from cached audio_scores.npz)
+        thr_box = QGroupBox("Auto-Label Thresholds (Instant Re-classify)")
+        thr_lay = QGridLayout(thr_box)
+        thr_lay.setSpacing(6)
+
+        def _make_prob_spin(val: float, tip_txt: str) -> QDoubleSpinBox:
+            sp = QDoubleSpinBox()
+            sp.setRange(0.05, 0.95)
+            sp.setSingleStep(0.05)
+            sp.setDecimals(2)
+            sp.setValue(val)
+            sp.setToolTip(tip_txt)
+            sp.valueChanged.connect(self._on_threshold_changed)
+            return sp
+
+        self.spn_t_sp = _make_prob_spin(
+            0.40, "Minimum PANNs Speech score for clean speech regions (default 0.40)."
+        )
+        self.spn_t_mu = _make_prob_spin(
+            0.40, "Minimum PANNs Music score to treat background/music as active (default 0.40)."
+        )
+        self.spn_t_sp_mixed = _make_prob_spin(
+            0.25,
+            "Speech threshold when music is active: lower if talking over music gets mislabeled as music (default 0.25).",
+        )
+        self.spn_t_sing = _make_prob_spin(
+            0.30,
+            "Singing guard: raise if soft speech over music gets marked music; lower if singing gets marked mixed (default 0.30).",
+        )
+        self.spn_min_dur = QDoubleSpinBox()
+        self.spn_min_dur.setRange(0.2, 10.0)
+        self.spn_min_dur.setSingleStep(0.5)
+        self.spn_min_dur.setDecimals(1)
+        self.spn_min_dur.setValue(1.5)
+        self.spn_min_dur.setToolTip("Regions shorter than this (s) merge into their best neighbor.")
+
+        thr_lay.addWidget(QLabel("Speech (t_sp):"), 0, 0)
+        thr_lay.addWidget(self.spn_t_sp, 0, 1)
+        thr_lay.addWidget(QLabel("Music (t_mu):"), 0, 2)
+        thr_lay.addWidget(self.spn_t_mu, 0, 3)
+        thr_lay.addWidget(QLabel("Talk-in-Music:"), 1, 0)
+        thr_lay.addWidget(self.spn_t_sp_mixed, 1, 1)
+        thr_lay.addWidget(QLabel("Singing Guard:"), 1, 2)
+        thr_lay.addWidget(self.spn_t_sing, 1, 3)
+        thr_lay.addWidget(QLabel("Min Dur (s):"), 2, 0)
+        thr_lay.addWidget(self.spn_min_dur, 2, 1)
+
+        self.btn_reclassify = QPushButton("Re-classify Regions (Instant)")
+        set_prop(self.btn_reclassify, "variant", "primary")
+        self.btn_reclassify.setToolTip("Re-run Step 3 region boundaries instantly from cached PANNs/VAD scores.")
+        self.btn_reclassify.clicked.connect(self._reclassify_regions)
+        thr_lay.addWidget(self.btn_reclassify, 2, 2, 1, 2)
+        ed_lay.addWidget(thr_box)
+        self._on_threshold_changed()
+
         ed_lay.addStretch(1)
 
         ed_scroll = QScrollArea()
@@ -323,6 +401,9 @@ class RegionsTab(QWidget):
             self.table.setItem(row_idx, 5, QTableWidgetItem(f"{r['confidence']:.2f} ({r['source']})"))
         if sel_row >= 0:
             self.table.selectRow(sel_row)
+            sel_item = self.table.item(sel_row, 0)
+            if sel_item is not None:
+                self.table.scrollToItem(sel_item)
         self.table.blockSignals(False)
         self.canvas.set_regions(regs, self._selected_region_id)
 
@@ -333,8 +414,14 @@ class RegionsTab(QWidget):
             self._pending_render = True
             return
         self._pending_render = False
-        t0 = self.spn_t0.value()
-        span = self.spn_span.value()
+        span = max(5.0, float(self.spn_span.value()))
+        total = self._total_duration_sec()
+        max_t0 = max(0.0, total - span) if total > 0 else self.spn_t0.maximum()
+        t0 = max(0.0, min(max_t0, float(self.spn_t0.value())))
+        if abs(t0 - float(self.spn_t0.value())) >= 0.05:
+            self.spn_t0.blockSignals(True)
+            self.spn_t0.setValue(t0)
+            self.spn_t0.blockSignals(False)
         self._sync_timeline_bar()
         out_png = self.project.tmp_dir / f"spec_window_{self._spec_buf_idx}.png"
         self._spec_buf_idx = 1 - self._spec_buf_idx
@@ -374,14 +461,25 @@ class RegionsTab(QWidget):
                 self.spn_t0.setValue(max_t0)
         self.render_window()
 
+    def _step_region(self, delta: int) -> None:
+        if not self.project or not self.project.regions:
+            return
+        regs = self.project.regions
+        cur_idx = next((i for i, r in enumerate(regs) if r["region_id"] == self._selected_region_id), -1)
+        if cur_idx < 0:
+            next_idx = 0 if delta >= 0 else len(regs) - 1
+        else:
+            next_idx = max(0, min(len(regs) - 1, cur_idx + delta))
+        self._select_region_by_id(regs[next_idx]["region_id"], force_frame=True)
+
     def _on_table_select(self) -> None:
         rows = self.table.selectionModel().selectedRows()
         if not rows or not self.project:
             return
         rid = int(self.table.item(rows[0].row(), 0).text())
-        self._select_region_by_id(rid, jump_window=False)
+        self._select_region_by_id(rid, force_frame=True)
 
-    def _select_region_by_id(self, rid: int, jump_window: bool = False) -> None:
+    def _select_region_by_id(self, rid: int, force_frame: bool = False) -> None:
         if not self.project:
             return
         self._selected_region_id = rid
@@ -389,8 +487,19 @@ class RegionsTab(QWidget):
         if reg:
             self.cmb_label.setCurrentText(reg["label"])
             self.spn_split.setValue(round((reg["start"] + reg["end"]) / 2.0, 2))
-            if jump_window or not (self.spn_t0.value() <= reg["start"] <= self.spn_t0.value() + self.spn_span.value()):
-                self.spn_t0.setValue(max(0.0, reg["start"] - 5.0))
+            cur_t0 = float(self.spn_t0.value())
+            new_t0 = compute_region_window_start(
+                reg["start"],
+                reg["end"],
+                cur_t0,
+                self.spn_span.value(),
+                self._total_duration_sec(),
+                force_frame=force_frame,
+            )
+            if abs(new_t0 - cur_t0) >= 0.05:
+                self.spn_t0.blockSignals(True)
+                self.spn_t0.setValue(new_t0)
+                self.spn_t0.blockSignals(False)
                 self.render_window()
         self._populate_table()
 
@@ -494,6 +603,91 @@ class RegionsTab(QWidget):
         self.project.save()
         self.project_modified.emit()
         QMessageBox.information(self, "Re-segmented", "Region re-segmented cleanly without altering untouched segment IDs.")
+
+    def _on_threshold_changed(self) -> None:
+        self.canvas.set_thresholds(
+            self.spn_t_sp.value(),
+            self.spn_t_mu.value(),
+            self.spn_t_sp_mixed.value(),
+            self.spn_t_sing.value(),
+        )
+
+    def _reclassify_regions(self) -> None:
+        if not self.project:
+            return
+        scores_npz = self.project.wav_path.with_name(self.project.wav_path.stem + "_scores.npz")
+        if not scores_npz.is_file():
+            QMessageBox.information(
+                self,
+                "Step 3 Cache Missing",
+                "Run Step 3 (Regions) in the Pipeline tab once first so cached frame scores exist.",
+            )
+            return
+        py = env_manager.venv_python()
+        if not py.is_file():
+            QMessageBox.warning(self, "Setup Required", "Install .venv dependencies in Setup tab first.")
+            return
+        if self._reclass_worker is not None and self._reclass_worker.isRunning():
+            return
+
+        if any(r.get("source") == "human" for r in self.project.regions):
+            ans = QMessageBox.question(
+                self,
+                "Overwrite Manual Region Edits?",
+                "Some regions were edited by hand. Re-classifying from thresholds will replace the region list "
+                "(you can still Undo with Ctrl+Z). Continue?",
+                QMessageBox.Yes | QMessageBox.No,
+            )
+            if ans != QMessageBox.Yes:
+                return
+
+        params = {
+            "t_sp": round(self.spn_t_sp.value(), 3),
+            "t_mu": round(self.spn_t_mu.value(), 3),
+            "t_sp_mixed": round(self.spn_t_sp_mixed.value(), 3),
+            "t_sing": round(self.spn_t_sing.value(), 3),
+            "min_dur": round(self.spn_min_dur.value(), 2),
+        }
+        sroot = env_manager.get_script_root()
+        code = (
+            f"import json, sys; sys.path.insert(0, {json.dumps(str(sroot))}); "
+            "import regions; "
+            f"params = json.loads({json.dumps(json.dumps(params))}); "
+            f"regions.run({json.dumps(str(self.project.wav_path))}, force=False, params=params)"
+        )
+        self.btn_reclassify.setEnabled(False)
+        env = env_manager.build_pipeline_env()
+        self._reclass_worker = SubprocessWorker([[str(py), "-c", code]], cwd=str(sroot), env=env, parent=self)
+        self._reclass_worker.finished_ok.connect(self._on_reclassify_done)
+        self._reclass_worker.start()
+
+    def _on_reclassify_done(self, ok: bool, msg: str) -> None:
+        self.btn_reclassify.setEnabled(True)
+        if not ok or not self.project:
+            QMessageBox.warning(self, "Re-classify Error", msg)
+            return
+        if not self.project.regions_csv.is_file():
+            QMessageBox.warning(self, "Re-classify Error", "Updated regions CSV was not found.")
+            return
+        with open(self.project.regions_csv, newline="", encoding="utf-8") as f:
+            new_rows = list(csv.DictReader(f))
+        self.project.replace_regions(new_rows, action_label="Re-classify regions")
+        self.project.save()
+        if self.project.regions:
+            t_cur = self.spn_t0.value()
+            near = next((r for r in self.project.regions if r["end"] >= t_cur), self.project.regions[0])
+            self._selected_region_id = near["region_id"]
+        else:
+            self._selected_region_id = None
+        self._populate_table()
+        self._sync_timeline_bar()
+        self.project_modified.emit()
+        QMessageBox.information(
+            self,
+            "Regions Re-classified",
+            f"Updated {len(self.project.regions)} region(s) from cached scores.\n"
+            "If you want segments updated to match, run Step 4 (Segment) in the Pipeline tab.",
+        )
 
     def _play_selected_region(self) -> None:
         if not self.project or self._selected_region_id is None:

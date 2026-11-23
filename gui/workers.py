@@ -129,6 +129,7 @@ for raw_line in sys.stdin:
         out_png = Path(req["out"])
 
         img_out = ""
+        img_span = span
         if wav_p.is_file():
             with sf.SoundFile(str(wav_p)) as f:
                 sr = int(f.samplerate)
@@ -137,6 +138,8 @@ for raw_line in sys.stdin:
                 f1 = max(f0, min(tot, int(round((t0 + span) * sr))))
                 f.seek(f0)
                 y = f.read(frames=f1 - f0, dtype="float32", always_2d=False)
+            actual_sr = sr
+            img_span = round(max(0.01, (f1 - f0) / float(actual_sr)), 4) if f1 > f0 else span
             if getattr(y, "ndim", 1) > 1:
                 y = y.mean(axis=1)
             if sr != 16000 and len(y) > 0:
@@ -157,18 +160,23 @@ for raw_line in sys.stdin:
                     img_out = str(out_png)
 
         sp_vals, mu_vals, sg_vals = [], [], []
+        scores_span = span
         sc = _load_scores(wav_p.with_name(wav_p.stem + "_scores.npz"))
         if sc is not None:
             n_tot = len(sc["sp"])
             i0 = max(0, min(n_tot, int(round(t0 * 100))))
             i1 = max(i0, min(n_tot, int(round((t0 + span) * 100))))
+            scores_span = round(max(0.01, (i1 - i0) / 100.0), 4) if i1 > i0 else span
             step = max(1, (i1 - i0) // 600)
             sp_vals = [round(float(v), 3) for v in sc["sp"][i0:i1:step]]
             mu_vals = [round(float(v), 3) for v in sc["mu"][i0:i1:step]]
             if sc["sg"] is not None:
                 sg_vals = [round(float(v), 3) for v in sc["sg"][i0:i1:step]]
 
-        print("__SPEC_JSON__:" + json.dumps({"img": img_out, "sp": sp_vals, "mu": mu_vals, "sg": sg_vals}), flush=True)
+        print("__SPEC_JSON__:" + json.dumps({
+            "img": img_out, "img_span": img_span,
+            "sp": sp_vals, "mu": mu_vals, "sg": sg_vals, "scores_span": scores_span,
+        }), flush=True)
     except Exception as exc:
         print("__SPEC_JSON__:" + json.dumps({"error": str(exc)}), flush=True)
 """
