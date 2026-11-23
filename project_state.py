@@ -30,6 +30,30 @@ SEG_COLS = [
     "region_id", "region_confidence", "start_edge", "end_edge",
     "needs_check", "file",
 ]
+DIALECT_NAMES: Dict[str, str] = {
+    "MSA": "Modern Standard Arabic",
+    "ALG": "Algerian Arabic",
+    "BAH": "Bahraini Arabic",
+    "EGY": "Egyptian Arabic",
+    "IRA": "Iraqi Arabic",
+    "IRQ": "Iraqi Arabic",
+    "JOR": "Jordanian Arabic",
+    "KSA": "Saudi Arabic",
+    "KUW": "Kuwaiti Arabic",
+    "LEB": "Lebanese Arabic",
+    "LIB": "Libyan Arabic",
+    "MAU": "Mauritanian Arabic",
+    "MOR": "Moroccan Arabic",
+    "OMA": "Omani Arabic",
+    "PAL": "Palestinian Arabic",
+    "QAT": "Qatari Arabic",
+    "SUD": "Sudanese Arabic",
+    "SYR": "Syrian Arabic",
+    "TUN": "Tunisian Arabic",
+    "UAE": "Emirati Arabic",
+    "YEM": "Yemeni Arabic",
+    "UNK": "Unknown / Silent",
+}
 CORPUS_COLS = [
     "video_id", "item_id", "start", "end", "duration", "label",
     "region_id", "region_confidence", "source", "start_edge", "end_edge",
@@ -38,8 +62,67 @@ CORPUS_COLS = [
     "snr_combined_db", "snr_label", "snr_disagree", "snr_source",
     "asr_a", "asr_b", "asr_a_norm", "asr_b_norm", "wer", "cer", "word_diff",
     "final_transcript", "status", "transcript_source", "asr_model_a", "asr_model_b",
-    "dialect", "dialect_conf", "dialect_top2", "edited_by", "edit_notes",
+    "dialect", "dialect_conf", "dialect_top2", "dialect_raw", "dialect_raw_conf",
+    "dialect_cluster", "edited_by", "edit_notes",
 ]
+
+
+def _parse_opt_float(val) -> Optional[float]:
+    if val is None or val == "":
+        return None
+    try:
+        f = float(val)
+        return None if math.isnan(f) else f
+    except (ValueError, TypeError):
+        return None
+
+
+def expand_dialect_name(code: str) -> str:
+    """Expand a 3-letter NADI ADI-20 dialect code to its full English name."""
+    clean = str(code or "").strip()
+    if not clean:
+        return ""
+    return DIALECT_NAMES.get(clean.upper(), clean)
+
+
+def format_dialect_cell(item: dict) -> str:
+    """Format compact dialect code + confidence percentage for table display."""
+    code = str(item.get("dialect") or "").strip()
+    if not code:
+        return "-"
+    conf = _parse_opt_float(item.get("dialect_conf"))
+    if conf is not None and 0.0 <= conf <= 1.0:
+        return f"{code} ({conf * 100:.0f}%)"
+    return code
+
+
+def format_dialect_tooltip(item: dict) -> str:
+    """Format multi-line hover tooltip with expanded dialect name, confidence, raw verdict & cluster."""
+    code = str(item.get("dialect") or "").strip()
+    if not code:
+        return "No dialect prediction available."
+    full = expand_dialect_name(code)
+    lines = [f"{code} — {full}" if full != code else code]
+    conf = _parse_opt_float(item.get("dialect_conf"))
+    if conf is not None and 0.0 <= conf <= 1.0:
+        lines.append(f"Processed Confidence: {conf * 100:.1f}%")
+    raw_code = str(item.get("dialect_raw") or "").strip()
+    raw_conf = _parse_opt_float(item.get("dialect_raw_conf"))
+    if raw_code:
+        raw_full = expand_dialect_name(raw_code)
+        raw_desc = f"{raw_code} — {raw_full}" if raw_full != raw_code else raw_code
+        raw_c_str = f" ({raw_conf * 100:.1f}%)" if (raw_conf is not None and 0.0 <= raw_conf <= 1.0) else ""
+        if raw_code != code:
+            lines.append(f"Raw Segment Verdict: {raw_desc}{raw_c_str} (adjusted by speaker clustering)")
+        else:
+            lines.append(f"Raw Segment Verdict: {raw_desc}{raw_c_str}")
+    cluster = str(item.get("dialect_cluster") or "").strip()
+    if cluster:
+        lines.append(f"Speaker Cluster: {cluster}")
+    top2 = str(item.get("dialect_top2") or "").strip()
+    if top2:
+        lines.append(f"Top-2: {top2}")
+    return "\n".join(lines)
 
 
 def make_seg_id(vid: str, start_s: float, end_s: float) -> str:
@@ -825,7 +908,15 @@ class CorpusProject:
         if self.asr_csv.is_file():
             for r in _read_csv_dicts(self.asr_csv):
                 sid = r.get("seg_id", "")
-                if sid in by_id and str(r.get("asr_a", "")) != "" and str(by_id[sid].get("asr_a", "")) == "":
+                if sid in by_id and (
+                    (str(r.get("asr_a", "")) != "" and str(by_id[sid].get("asr_a", "")) == "")
+                    or (str(r.get("dialect_raw", "")) != "" and str(by_id[sid].get("dialect_raw", "")) == "")
+                ):
+                    return True
+        if self.dialect_csv.is_file():
+            for r in _read_csv_dicts(self.dialect_csv):
+                sid = r.get("seg_id", "")
+                if sid in by_id and str(r.get("dialect_cluster", "")) != "" and str(by_id[sid].get("dialect_cluster", "")) == "":
                     return True
         return False
 
@@ -839,7 +930,7 @@ class CorpusProject:
                 "squim_stoi", "squim_pesq", "snr_combined_db", "snr_label", "snr_source",
                 "asr_a", "asr_b", "asr_a_norm", "asr_b_norm", "wer", "cer", "word_diff",
                 "final_transcript", "status", "transcript_source", "asr_model_a", "asr_model_b",
-                "dialect", "dialect_conf", "dialect_top2",
+                "dialect", "dialect_conf", "dialect_top2", "dialect_raw", "dialect_raw_conf", "dialect_cluster",
             )
             for it in fresh:
                 old = old_map.get(it["item_id"])

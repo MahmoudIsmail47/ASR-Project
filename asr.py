@@ -19,6 +19,7 @@ from dialect import (
     DEFAULT_MODEL as DEFAULT_DIALECT_MODEL,
     DIALECT_COLS,
     Adi20DialectTagger,
+    cluster_and_pool_dialects,
 )
 
 SR = 16000
@@ -53,6 +54,9 @@ ASR_COLS = [
     "dialect",
     "dialect_conf",
     "dialect_top2",
+    "dialect_raw",
+    "dialect_raw_conf",
+    "dialect_cluster",
 ]
 
 # Arabic diacritics / tashkeel, Quranic marks, and tatweel
@@ -971,9 +975,24 @@ def transcribe_segment(
     text_b = backend_b.transcribe_file(wav_path)
     comp = compare_transcripts(text_a, text_b, p=p)
     if dialect_tagger is not None:
-        d_res = dialect_tagger.predict_file(wav_path)
+        raw_d = dialect_tagger.predict_file(wav_path)
+        d_res = {
+            "dialect": raw_d.get("dialect", ""),
+            "dialect_conf": raw_d.get("dialect_conf", np.nan),
+            "dialect_top2": raw_d.get("dialect_top2", ""),
+            "dialect_raw": raw_d.get("dialect_raw", raw_d.get("dialect", "")),
+            "dialect_raw_conf": raw_d.get("dialect_raw_conf", raw_d.get("dialect_conf", np.nan)),
+            "dialect_cluster": raw_d.get("dialect_cluster", ""),
+        }
     else:
-        d_res = dict(dialect="", dialect_conf=np.nan, dialect_top2="")
+        d_res = dict(
+            dialect="",
+            dialect_conf=np.nan,
+            dialect_top2="",
+            dialect_raw="",
+            dialect_raw_conf=np.nan,
+            dialect_cluster="",
+        )
     return dict(
         asr_a=text_a,
         asr_b=text_b,
@@ -1109,7 +1128,15 @@ def _print_summary(df: pd.DataFrame) -> None:
                 a_pct = sum(1 for s in sub["status"] if s == "accepted") / len(sub) * 100.0
                 print(f"  {grp:5s} (n={len(sub)}): accepted {a_pct:.1f}% | mean CER {sub['cer'].mean():.3f}")
     if "dialect" in df.columns and any(str(d) for d in df["dialect"]):
-        print("dialect counts:\n" + df["dialect"].value_counts().to_string())
+        if "dialect_cluster" in df.columns:
+            clusters = {str(c) for c in df["dialect_cluster"] if str(c)}
+            if clusters:
+                print(f"dialect speaker clusters: {len(clusters)}")
+        print("dialect counts (processed):\n" + df["dialect"].value_counts().to_string())
+        if "dialect_raw" in df.columns and any(
+            str(r) != str(p) for r, p in zip(df["dialect_raw"], df["dialect"])
+        ):
+            print("dialect counts (raw):\n" + df["dialect_raw"].value_counts().to_string())
 
 
 def run(
@@ -1202,7 +1229,10 @@ def run(
             tagger = Adi20DialectTagger(repo_id=dialect_model, device=dev)
             try:
                 for idx, sid in enumerate(tqdm(missing_d, desc="Dialect"), start=1):
-                    dialect_preds[sid] = tagger.predict_file(seg_paths[sid])
+                    try:
+                        dialect_preds[sid] = tagger.predict_file(seg_paths[sid], return_details=True)
+                    except TypeError:
+                        dialect_preds[sid] = tagger.predict_file(seg_paths[sid])
                     if idx % 20 == 0 or idx == len(missing_d):
                         d_cache_path.write_text(
                             json.dumps(
@@ -1219,6 +1249,17 @@ def run(
             finally:
                 tagger.unload()
 
+    dur_map = {
+        r.seg_id: max(0.0, float(r.end) - float(r.start))
+        for r in df_in.itertuples()
+        if hasattr(r, "start") and hasattr(r, "end")
+    }
+    dialect_final = (
+        cluster_and_pool_dialects(dialect_preds, durations=dur_map)
+        if run_dialect
+        else {}
+    )
+
     # Pass 4: Agreement scoring & output CSV
     rows = []
     for r in df_in.itertuples():
@@ -1226,11 +1267,25 @@ def run(
         ta = cache["asr_a"].get(sid, "")
         tb = cache["asr_b"].get(sid, "")
         comp = compare_transcripts(ta, tb, p=local_p)
-        d_res = (
-            dialect_preds.get(sid, dict(dialect="UNK", dialect_conf=0.0, dialect_top2=""))
-            if run_dialect
-            else dict(dialect="", dialect_conf=np.nan, dialect_top2="")
-        )
+        if run_dialect:
+            df_entry = dialect_final.get(sid, {})
+            d_res = {
+                "dialect": df_entry.get("dialect", "UNK"),
+                "dialect_conf": df_entry.get("dialect_conf", 0.0),
+                "dialect_top2": df_entry.get("dialect_top2", ""),
+                "dialect_raw": df_entry.get("dialect_raw", df_entry.get("dialect", "UNK")),
+                "dialect_raw_conf": df_entry.get("dialect_raw_conf", df_entry.get("dialect_conf", 0.0)),
+                "dialect_cluster": df_entry.get("dialect_cluster", ""),
+            }
+        else:
+            d_res = dict(
+                dialect="",
+                dialect_conf=np.nan,
+                dialect_top2="",
+                dialect_raw="",
+                dialect_raw_conf=np.nan,
+                dialect_cluster="",
+            )
         rows.append(
             dict(
                 asr_a=ta,

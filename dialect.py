@@ -3,6 +3,7 @@
 import argparse
 import gc
 import json
+import math
 import os
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -16,8 +17,15 @@ DEFAULT_MODEL = "NAMAA-Space/nadi26-adi20-ecapa-tdnn"
 BASE_HPARAMS_REPO = "speechbrain/lang-id-voxlingua107-ecapa"
 SR = 16000
 MAX_DURATION_S = 30.0
-DIALECT_COLS = ["dialect", "dialect_conf", "dialect_top2"]
-CACHE_SCHEMA_VERSION = 2
+DIALECT_COLS = [
+    "dialect",
+    "dialect_conf",
+    "dialect_top2",
+    "dialect_raw",
+    "dialect_raw_conf",
+    "dialect_cluster",
+]
+CACHE_SCHEMA_VERSION = 3
 
 
 def default_device() -> str:
@@ -41,6 +49,176 @@ def parse_labels(labels_obj) -> List[str]:
             items = sorted(labels_obj.items(), key=lambda kv: int(kv[0]))
             return [str(v) for _, v in items]
     raise ValueError(f"Unrecognized dialect labels structure: {type(labels_obj)}")
+
+
+def _extract_unit_embedding(emb) -> List[float]:
+    """Flatten and L2-normalize an ECAPA utterance embedding into a rounded Python float list."""
+    if emb is None:
+        return []
+    raw = emb
+    if hasattr(raw, "detach"):
+        raw = raw.detach()
+    if hasattr(raw, "cpu"):
+        raw = raw.cpu()
+    if hasattr(raw, "tolist"):
+        raw = raw.tolist()
+    while isinstance(raw, (list, tuple)) and len(raw) == 1 and isinstance(raw[0], (list, tuple)):
+        raw = raw[0]
+    if not isinstance(raw, (list, tuple)) or len(raw) < 4:
+        return []
+    try:
+        vals = [float(v) for v in raw]
+    except (TypeError, ValueError):
+        return []
+    norm = math.sqrt(sum(v * v for v in vals))
+    if norm <= 1e-12 or math.isnan(norm):
+        return []
+    return [round(v / norm, 5) for v in vals]
+
+
+def cluster_and_pool_dialects(
+    preds: Dict[str, dict],
+    durations: Optional[Dict[str, float]] = None,
+    sim_threshold: float = 0.55,
+    pool_alpha: float = 0.80,
+) -> Dict[str, dict]:
+    """Cluster segments by ECAPA speaker-embedding cosine similarity and pool dialect probabilities per cluster."""
+    dur_map = durations or {}
+    out: Dict[str, dict] = {}
+    eligible_sids: List[str] = []
+    unit_embs: List[List[float]] = []
+
+    for sid, raw_entry in preds.items():
+        e = dict(raw_entry)
+        raw_d = str(e.get("dialect_raw") or e.get("dialect") or "")
+        raw_c = e.get("dialect_raw_conf") if e.get("dialect_raw_conf") not in (None, "") else e.get("dialect_conf", 0.0)
+        try:
+            raw_cf = round(float(raw_c), 3)
+        except (TypeError, ValueError):
+            raw_cf = 0.0
+        entry = dict(
+            dialect=str(e.get("dialect") or raw_d),
+            dialect_conf=raw_cf,
+            dialect_top2=str(e.get("dialect_top2") or ""),
+            dialect_raw=raw_d,
+            dialect_raw_conf=raw_cf,
+            dialect_cluster="",
+        )
+        out[sid] = entry
+
+        emb = e.get("embedding")
+        probs = e.get("probs")
+        if (
+            raw_d != "UNK"
+            and isinstance(emb, (list, tuple))
+            and len(emb) >= 4
+            and isinstance(probs, dict)
+            and probs
+        ):
+            norm = math.sqrt(sum(float(v) * float(v) for v in emb))
+            if norm > 1e-12:
+                eligible_sids.append(sid)
+                unit_embs.append([float(v) / norm for v in emb])
+
+    n = len(eligible_sids)
+    if n == 0:
+        return out
+
+    # Average-linkage agglomerative clustering on cosine similarity using Lance-Williams updates
+    clusters: Dict[int, List[int]] = {i: [i] for i in range(n)}
+    active = list(range(n))
+    sim: Dict[tuple, float] = {}
+    for i in range(n):
+        ei = unit_embs[i]
+        for j in range(i + 1, n):
+            sim[(i, j)] = sum(a * b for a, b in zip(ei, unit_embs[j]))
+
+    while len(active) > 1:
+        best_pair = None
+        best_sim = -2.0
+        for a_idx in range(len(active)):
+            ca = active[a_idx]
+            for b_idx in range(a_idx + 1, len(active)):
+                cb = active[b_idx]
+                s_val = sim[(ca, cb) if ca < cb else (cb, ca)]
+                if s_val > best_sim:
+                    best_sim = s_val
+                    best_pair = (ca, cb)
+        if best_pair is None or best_sim < sim_threshold:
+            break
+
+        ca, cb = best_pair
+        sz_a = len(clusters[ca])
+        sz_b = len(clusters[cb])
+        sz_tot = sz_a + sz_b
+        new_sims: Dict[int, float] = {}
+        for ck in active:
+            if ck in (ca, cb):
+                continue
+            sa = sim[(ca, ck) if ca < ck else (ck, ca)]
+            sb = sim[(cb, ck) if cb < ck else (ck, cb)]
+            new_sims[ck] = (sz_a * sa + sz_b * sb) / sz_tot
+
+        clusters[ca].extend(clusters[cb])
+        del clusters[cb]
+        active = [cid for cid in active if cid != cb]
+        for ck, s_val in new_sims.items():
+            sim[(ca, ck) if ca < ck else (ck, ca)] = s_val
+
+    def _cluster_sort_key(idxs: List[int]) -> tuple:
+        tot_dur = sum(max(0.5, float(dur_map.get(eligible_sids[i], 3.0) or 3.0)) for i in idxs)
+        return (tot_dur, len(idxs))
+
+    sorted_clusters = sorted(clusters.values(), key=_cluster_sort_key, reverse=True)
+    for spk_idx, member_idxs in enumerate(sorted_clusters):
+        c_name = f"spk_{spk_idx}"
+        m = len(member_idxs)
+        member_sids = [eligible_sids[i] for i in member_idxs]
+        if m == 1:
+            out[member_sids[0]]["dialect_cluster"] = c_name
+            continue
+
+        pooled: Dict[str, float] = {}
+        w_total = 0.0
+        for sid in member_sids:
+            dur_w = max(0.5, float(dur_map.get(sid, 3.0) or 3.0))
+            conf_w = max(0.15, float(out[sid]["dialect_raw_conf"] or 0.0))
+            w = dur_w * conf_w
+            w_total += w
+            for lbl, pr in preds[sid]["probs"].items():
+                pooled[lbl] = pooled.get(lbl, 0.0) + w * float(pr)
+
+        if w_total <= 0 or not pooled:
+            for sid in member_sids:
+                out[sid]["dialect_cluster"] = c_name
+            continue
+
+        p_sum = sum(pooled.values()) or 1.0
+        p_cluster = {lbl: val / p_sum for lbl, val in pooled.items()}
+        alpha = pool_alpha if m >= 3 else min(pool_alpha, 0.65)
+
+        for sid in member_sids:
+            p_raw = preds[sid]["probs"]
+            all_lbls = set(p_cluster.keys()) | set(p_raw.keys())
+            blended = {
+                lbl: (1.0 - alpha) * float(p_raw.get(lbl, 0.0)) + alpha * float(p_cluster.get(lbl, 0.0))
+                for lbl in all_lbls
+            }
+            b_sum = sum(blended.values()) or 1.0
+            normed = {lbl: val / b_sum for lbl, val in blended.items()}
+            ranked = sorted(normed.items(), key=lambda kv: kv[1], reverse=True)
+            lbl1, p1 = ranked[0]
+            if len(ranked) > 1:
+                lbl2, p2 = ranked[1]
+                top2_str = f"{lbl1}:{p1:.2f}|{lbl2}:{p2:.2f}"
+            else:
+                top2_str = f"{lbl1}:{p1:.2f}"
+            out[sid]["dialect"] = lbl1
+            out[sid]["dialect_conf"] = round(p1, 3)
+            out[sid]["dialect_top2"] = top2_str
+            out[sid]["dialect_cluster"] = c_name
+
+    return out
 
 
 class Adi20DialectTagger:
@@ -147,13 +325,29 @@ class Adi20DialectTagger:
         classifier.eval()
         self.classifier = classifier
 
-    def predict_waveform(self, x: np.ndarray, sr: int = SR) -> Dict[str, object]:
+    def predict_waveform(
+        self,
+        x: np.ndarray,
+        sr: int = SR,
+        return_details: bool = False,
+    ) -> Dict[str, object]:
         """Predict top-1 dialect, confidence, and top-2 breakdown for a 16 kHz mono array."""
         arr = np.asarray(x, dtype=np.float32)
         if arr.ndim > 1:
             arr = arr.mean(axis=1)
         if len(arr) < 1600 or float(np.abs(arr).max()) < 1e-7:
-            return dict(dialect="UNK", dialect_conf=0.0, dialect_top2="")
+            res: Dict[str, object] = dict(
+                dialect="UNK",
+                dialect_conf=0.0,
+                dialect_top2="",
+                dialect_raw="UNK",
+                dialect_raw_conf=0.0,
+                dialect_cluster="",
+            )
+            if return_details:
+                res["probs"] = {}
+                res["embedding"] = []
+            return res
 
         if sr != SR:
             import librosa
@@ -192,12 +386,28 @@ class Adi20DialectTagger:
         else:
             top2_str = f"{lbl1}:{p1:.2f}"
 
-        return dict(dialect=lbl1, dialect_conf=round(p1, 3), dialect_top2=top2_str)
+        conf_r = round(p1, 3)
+        res = dict(
+            dialect=lbl1,
+            dialect_conf=conf_r,
+            dialect_top2=top2_str,
+            dialect_raw=lbl1,
+            dialect_raw_conf=conf_r,
+            dialect_cluster="",
+        )
+        if return_details:
+            probs_dict = {
+                (self.labels[i] if i < len(self.labels) else str(i)): round(float(pr), 5)
+                for i, pr in enumerate(p_list)
+            }
+            res["probs"] = probs_dict
+            res["embedding"] = _extract_unit_embedding(emb)
+        return res
 
-    def predict_file(self, wav_path) -> Dict[str, object]:
+    def predict_file(self, wav_path, return_details: bool = False) -> Dict[str, object]:
         """Load a WAV file and predict its Arabic dialect tag."""
         audio, sr = sf.read(str(wav_path), dtype="float32")
-        return self.predict_waveform(audio, sr=sr)
+        return self.predict_waveform(audio, sr=sr, return_details=return_details)
 
     def unload(self) -> None:
         """Release model weights and clear GPU cache."""
@@ -220,6 +430,8 @@ def run(
     repo_id: str = DEFAULT_MODEL,
     device: Optional[str] = None,
     force: bool = False,
+    cluster: bool = True,
+    sim_threshold: float = 0.55,
 ) -> pd.DataFrame:
     """Tag every segment in the latest video CSV with NADI-26 ADI-20 dialect labels."""
     wav = Path(wav)
@@ -252,14 +464,20 @@ def run(
             for idx, r in enumerate(tqdm(missing_rows, desc="Dialect"), start=1):
                 seg_file = seg_dir / str(r.file) if getattr(r, "file", "") else None
                 if seg_file is not None and seg_file.is_file():
-                    res = tagger.predict_file(seg_file)
+                    try:
+                        res = tagger.predict_file(seg_file, return_details=True)
+                    except TypeError:
+                        res = tagger.predict_file(seg_file)
                 else:
                     if full_wav is None:
                         full_wav, sr_w = sf.read(str(wav), dtype="float32")
                         assert sr_w == SR, f"expected {SR} Hz WAV, got {sr_w}"
                     s_i = max(0, int(round(float(r.start) * SR)))
                     e_i = min(len(full_wav), int(round(float(r.end) * SR)))
-                    res = tagger.predict_waveform(full_wav[s_i:e_i], sr=SR)
+                    try:
+                        res = tagger.predict_waveform(full_wav[s_i:e_i], sr=SR, return_details=True)
+                    except TypeError:
+                        res = tagger.predict_waveform(full_wav[s_i:e_i], sr=SR)
                 preds[r.seg_id] = res
                 if idx % 20 == 0 or idx == len(missing_rows):
                     cache_path.write_text(
@@ -273,14 +491,28 @@ def run(
         finally:
             tagger.unload()
 
+    dur_map = {
+        r.seg_id: max(0.0, float(r.end) - float(r.start))
+        for r in df.itertuples()
+        if hasattr(r, "start") and hasattr(r, "end")
+    }
+    if cluster:
+        final_preds = cluster_and_pool_dialects(preds, durations=dur_map, sim_threshold=sim_threshold)
+    else:
+        final_preds = cluster_and_pool_dialects(preds, durations=dur_map, sim_threshold=2.0, pool_alpha=0.0)
+
     out = df.copy()
-    out["dialect"] = [preds[sid]["dialect"] for sid in out["seg_id"]]
-    out["dialect_conf"] = [preds[sid]["dialect_conf"] for sid in out["seg_id"]]
-    out["dialect_top2"] = [preds[sid]["dialect_top2"] for sid in out["seg_id"]]
+    for col in DIALECT_COLS:
+        out[col] = [final_preds[sid][col] for sid in out["seg_id"]]
     out.to_csv(out_csv, index=False)
 
     print("\nwritten:", out_csv)
-    print("dialect counts:\n" + out["dialect"].value_counts().to_string())
+    clusters = {final_preds[sid]["dialect_cluster"] for sid in out["seg_id"] if final_preds[sid]["dialect_cluster"]}
+    if clusters:
+        print(f"dialect speaker clusters: {len(clusters)}")
+    print("dialect counts (processed):\n" + out["dialect"].value_counts().to_string())
+    if any(str(final_preds[sid]["dialect_raw"]) != str(final_preds[sid]["dialect"]) for sid in out["seg_id"]):
+        print("dialect counts (raw):\n" + out["dialect_raw"].value_counts().to_string())
     return out
 
 
@@ -289,6 +521,7 @@ if __name__ == "__main__":
     ap.add_argument("wav", help="Path to 16 kHz mono WAV")
     ap.add_argument("--model", default=DEFAULT_MODEL, help="Hugging Face dialect model ID")
     ap.add_argument("--device", default=None, help="cuda or cpu (auto-detected if omitted)")
+    ap.add_argument("--no-cluster", action="store_true", help="Disable speaker-embedding clustering")
     ap.add_argument("--force", action="store_true", help="Ignore dialect cache and recompute")
     args = ap.parse_args()
-    run(args.wav, repo_id=args.model, device=args.device, force=args.force)
+    run(args.wav, repo_id=args.model, device=args.device, force=args.force, cluster=not args.no_cluster)

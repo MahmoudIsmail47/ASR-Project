@@ -37,6 +37,9 @@ from project_state import (
     SEGMENT_LABELS,
     SNR_LABELS,
     assemble_diff_choices,
+    expand_dialect_name,
+    format_dialect_cell,
+    format_dialect_tooltip,
     highlight_word_diffs,
     render_interactive_word_diffs,
 )
@@ -181,7 +184,7 @@ class ReviewTab(QWidget):
         hdr.setSectionResizeMode(QHeaderView.Interactive)
         hdr.setStretchLastSection(False)
         hdr.setMinimumSectionSize(40)
-        for col_idx, width in enumerate((190, 65, 65, 55, 70, 105, 105, 68, 95)):
+        for col_idx, width in enumerate((190, 65, 65, 55, 70, 105, 105, 105, 95)):
             self.table.setColumnWidth(col_idx, width)
         self.table.setHorizontalScrollMode(QTableWidget.ScrollPerPixel)
         self.table.setSelectionBehavior(QTableWidget.SelectRows)
@@ -301,6 +304,10 @@ class ReviewTab(QWidget):
         for w in (self.txt_dialect, self.btn_dialect, self.btn_re_snr, self.btn_re_asr):
             d_row.addWidget(w)
         meta_lay.addLayout(d_row, 3, 3, 1, 2)
+        self.lbl_dialect_detail = QLabel("Dialect details: -")
+        set_prop(self.lbl_dialect_detail, "muted", "true")
+        self.lbl_dialect_detail.setWordWrap(True)
+        meta_lay.addWidget(self.lbl_dialect_detail, 4, 0, 1, 5)
         rlay.addWidget(meta_box)
 
         # Dual ASR Comparison & Arabic Transcript Editor
@@ -312,8 +319,8 @@ class ReviewTab(QWidget):
         asr_lay.addWidget(self.lbl_metrics)
 
         self.lbl_diff_hint = QLabel(
-            "Click any highlighted phrase in ASR-A or ASR-B to pick per-diff (green = chosen), "
-            "or choose full A / B below."
+            "Click any highlighted phrase in ASR-A or ASR-B to pick per-diff "
+            "(green = chosen; click again to unselect), or choose full A / B below."
         )
         set_prop(self.lbl_diff_hint, "muted", "true")
         self.lbl_diff_hint.setWordWrap(True)
@@ -384,9 +391,18 @@ class ReviewTab(QWidget):
         self.btn_reset_diffs.clicked.connect(self._reset_diff_picks)
         self.lbl_diff_status = QLabel("")
         set_prop(self.lbl_diff_status, "muted", "true")
+        self.btn_prev_seg = QPushButton("<< Prev Segment")
+        self.btn_prev_seg.setToolTip("Go to previous segment in the filtered list (Alt+Left)")
+        self.btn_prev_seg.clicked.connect(lambda: self._step_segment(-1))
+        self.btn_next_seg = QPushButton("Next Segment >>")
+        set_prop(self.btn_next_seg, "variant", "primary")
+        self.btn_next_seg.setToolTip("Move to next segment in the filtered list (Alt+Right)")
+        self.btn_next_seg.clicked.connect(lambda: self._step_segment(1))
         save_row.addWidget(self.btn_save_edit)
         save_row.addWidget(self.btn_reset_diffs)
         save_row.addWidget(self.lbl_diff_status, 1)
+        save_row.addWidget(self.btn_prev_seg)
+        save_row.addWidget(self.btn_next_seg)
         be_lay.addLayout(save_row)
 
         asr_split.addWidget(bottom_edit_w)
@@ -423,6 +439,8 @@ class ReviewTab(QWidget):
         QShortcut(QKeySequence("Ctrl+2"), self, activated=lambda: self._choose("pick_b"))
         QShortcut(QKeySequence("Ctrl+3"), self, activated=lambda: self._choose("difficult"))
         QShortcut(QKeySequence("Ctrl+Return"), self, activated=lambda: self._choose("edit"))
+        QShortcut(QKeySequence("Alt+Left"), self, activated=lambda: self._step_segment(-1))
+        QShortcut(QKeySequence("Alt+Right"), self, activated=lambda: self._step_segment(1))
         QShortcut(QKeySequence(Qt.Key_Space), self, activated=self._toggle_play)
 
     def set_project(self, project: Optional[CorpusProject]) -> None:
@@ -479,7 +497,11 @@ class ReviewTab(QWidget):
             if dis_only and not it["snr_disagree"]:
                 continue
             if q:
-                hay = f"{it['item_id']} {it.get('dialect', '')} {it.get('asr_a', '')} {it.get('asr_b', '')} {it.get('final_transcript', '')}".lower()
+                d_full = expand_dialect_name(str(it.get("dialect", "")))
+                hay = (
+                    f"{it['item_id']} {it.get('dialect', '')} {d_full} {it.get('dialect_raw', '')} "
+                    f"{it.get('asr_a', '')} {it.get('asr_b', '')} {it.get('final_transcript', '')}"
+                ).lower()
                 if q not in hay:
                     continue
             filtered.append(it)
@@ -505,6 +527,7 @@ class ReviewTab(QWidget):
                 flag_tips.append(f"EDITED: Manually edited by {it['edited_by']}")
 
             snr_txt = f"{it['snr_combined_db']} ({it['snr_label']})" if it.get("snr_combined_db", "") != "" else it.get("snr_label", "-")
+            dialect_txt = format_dialect_cell(it)
             vals = [
                 it["item_id"],
                 f"{it['start']:.2f}",
@@ -513,13 +536,15 @@ class ReviewTab(QWidget):
                 it["label"],
                 str(snr_txt),
                 it["status"],
-                str(it.get("dialect", "") or "-"),
+                dialect_txt,
                 ",".join(flags),
             ]
             for col_i, txt in enumerate(vals):
                 cell = QTableWidgetItem(txt)
                 if col_i == 0:
                     cell.setToolTip(it["item_id"])
+                elif col_i == 7:
+                    cell.setToolTip(format_dialect_tooltip(it))
                 elif col_i == 8 and flag_tips:
                     cell.setToolTip("\n".join(flag_tips))
                 if col_i == 6:
@@ -573,6 +598,24 @@ class ReviewTab(QWidget):
         if it.get("snr_label") in SNR_LABELS:
             self.cmb_snr.setCurrentText(it["snr_label"])
         self.txt_dialect.setText(str(it.get("dialect", "")))
+        d_tip = format_dialect_tooltip(it)
+        self.txt_dialect.setToolTip(d_tip)
+        d_code = str(it.get("dialect") or "").strip()
+        if d_code:
+            d_full = expand_dialect_name(d_code)
+            d_c = it.get("dialect_conf", "")
+            c_part = f" ({float(d_c) * 100:.1f}%)" if str(d_c) not in ("", "nan", "None") else ""
+            raw_c = str(it.get("dialect_raw") or "").strip()
+            raw_conf = it.get("dialect_raw_conf", "")
+            rc_part = f" ({float(raw_conf) * 100:.1f}%)" if str(raw_conf) not in ("", "nan", "None") else ""
+            raw_part = f" | Raw: {raw_c}{rc_part}" if raw_c else ""
+            spk_part = f" | Cluster: {it['dialect_cluster']}" if it.get("dialect_cluster") else ""
+            self.lbl_dialect_detail.setText(
+                f"Dialect: {d_code} ({d_full}){c_part}{raw_part}{spk_part}"
+            )
+        else:
+            self.lbl_dialect_detail.setText("Dialect details: -")
+        self.lbl_dialect_detail.setToolTip(d_tip)
 
         self.lbl_snr_detail.setText(
             f"SNR: Energy={it.get('snr_energy_db', '-')}, WADA={it.get('snr_wada_db', '-')}, "
@@ -630,11 +673,38 @@ class ReviewTab(QWidget):
             did = int(parts[1])
         except ValueError:
             return
-        self._diff_choices[did] = parts[2]
+        if self._diff_choices.get(did) == parts[2]:
+            self._diff_choices.pop(did, None)
+        else:
+            self._diff_choices[did] = parts[2]
         self._refresh_diff_views(it)
-        self.txt_final.setPlainText(
-            assemble_diff_choices(self._diff_chunks, self._diff_choices, default_side="a")
-        )
+        if self._diff_choices:
+            self.txt_final.setPlainText(
+                assemble_diff_choices(self._diff_chunks, self._diff_choices, default_side="a")
+            )
+        else:
+            seed_text = str(it.get("final_transcript") or it.get("asr_a") or "")
+            self.txt_final.setPlainText(seed_text)
+
+    def _step_segment(self, delta: int) -> None:
+        if not self._filtered_items:
+            return
+        cur_row = self.table.currentRow()
+        if cur_row < 0 and self._current_id:
+            cur_row = next(
+                (i for i, x in enumerate(self._filtered_items) if x["item_id"] == self._current_id),
+                0,
+            )
+        if cur_row < 0:
+            cur_row = 0
+        target = max(0, min(len(self._filtered_items) - 1, cur_row + delta))
+        if target == cur_row and self.table.currentRow() == target:
+            return
+        self._stop_playback()
+        self.table.selectRow(target)
+        idx_item = self.table.item(target, 0)
+        if idx_item is not None:
+            self.table.scrollToItem(idx_item)
 
     def _reset_diff_picks(self) -> None:
         if not self.project or not self._current_id:

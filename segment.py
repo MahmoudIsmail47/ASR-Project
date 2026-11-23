@@ -608,6 +608,9 @@ def build_corpus_skeleton(wav, include_silence: bool = False) -> pd.DataFrame:
                 dialect=drow.get("dialect", arow.get("dialect", "")),
                 dialect_conf=drow.get("dialect_conf", arow.get("dialect_conf", np.nan)),
                 dialect_top2=drow.get("dialect_top2", arow.get("dialect_top2", "")),
+                dialect_raw=drow.get("dialect_raw", arow.get("dialect_raw", "")),
+                dialect_raw_conf=drow.get("dialect_raw_conf", arow.get("dialect_raw_conf", np.nan)),
+                dialect_cluster=drow.get("dialect_cluster", arow.get("dialect_cluster", "")),
                 edited_by="",
                 edit_notes="",
             )
@@ -656,6 +659,9 @@ def build_corpus_skeleton(wav, include_silence: bool = False) -> pd.DataFrame:
                 dialect="",
                 dialect_conf=np.nan,
                 dialect_top2="",
+                dialect_raw="",
+                dialect_raw_conf=np.nan,
+                dialect_cluster="",
                 edited_by="",
                 edit_notes="",
             )
@@ -669,7 +675,8 @@ def build_corpus_skeleton(wav, include_silence: bool = False) -> pd.DataFrame:
         "snr_combined_db", "snr_label", "snr_disagree", "snr_source",
         "asr_a", "asr_b", "asr_a_norm", "asr_b_norm", "wer", "cer", "word_diff",
         "final_transcript", "status", "transcript_source", "asr_model_a", "asr_model_b",
-        "dialect", "dialect_conf", "dialect_top2", "edited_by", "edit_notes",
+        "dialect", "dialect_conf", "dialect_top2", "dialect_raw", "dialect_raw_conf",
+        "dialect_cluster", "edited_by", "edit_notes",
     ]
     df = pd.DataFrame(records, columns=cols)
     if not df.empty:
