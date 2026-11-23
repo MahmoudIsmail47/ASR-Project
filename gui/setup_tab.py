@@ -191,15 +191,15 @@ class SetupTab(QWidget):
         self.chk_sys_pkgs.setChecked(True)
         set_prop(self.chk_sys_pkgs, "toggle", "true")
         self.chk_sys_pkgs.setCursor(Qt.PointingHandCursor)
+        sys_pkg_hint = QLabel(
+            "(Optional: lets .venv reuse existing global/conda packages such as CUDA PyTorch)"
+        )
+        set_prop(sys_pkg_hint, "muted", "true")
         set_hint(
             "Creates .venv with --system-site-packages so already-installed global/conda "
             "packages (like CUDA PyTorch) are reused without re-downloading.",
             self.chk_sys_pkgs, sys_pkg_hint,
         )
-        sys_pkg_hint = QLabel(
-            "(Optional: lets .venv reuse existing global/conda packages such as CUDA PyTorch)"
-        )
-        set_prop(sys_pkg_hint, "muted", "true")
         sys_pkg_row.addWidget(self.chk_sys_pkgs)
         sys_pkg_row.addWidget(sys_pkg_hint)
         sys_pkg_row.addStretch(1)
@@ -241,7 +241,6 @@ class SetupTab(QWidget):
         set_hint("Create or repair the app's isolated .venv Python environment.", self.btn_create_venv)
         set_hint("Install every missing Python package group into .venv.", self.btn_install_all)
         set_hint("Create a local ffmpeg shim inside bin/ using imageio-ffmpeg if system ffmpeg is missing.", self.btn_ffmpeg_shim)
-        set_hint("Pre-download PANNs, Silero VAD, SQUIM, Cohere INT4, Audar Flash, and NADI-26 checkpoints into cache.", self.btn_prefetch_models)
         sys_lay.addLayout(btn_row)
         root.addWidget(sys_box)
 
@@ -280,6 +279,7 @@ class SetupTab(QWidget):
         self.btn_prefetch_models = QPushButton("3. Pre-download All Models (~3.6 GB)")
         set_prop(self.btn_prefetch_models, "variant", "primary")
         self.btn_prefetch_models.clicked.connect(self._prefetch_models)
+        set_hint("Pre-download PANNs, Silero VAD, SQUIM, Cohere INT4, Audar Flash, and NADI-26 checkpoints into cache.", self.btn_prefetch_models)
         chips_row.addWidget(self.btn_prefetch_models)
         mod_lay.addLayout(chips_row)
         root.addWidget(mod_box)
