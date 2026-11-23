@@ -16,7 +16,7 @@ from tqdm import tqdm
 DEFAULT_MODEL = "NAMAA-Space/nadi26-adi20-ecapa-tdnn"
 BASE_HPARAMS_REPO = "speechbrain/lang-id-voxlingua107-ecapa"
 SPEAKER_EMBED_REPO = "speechbrain/spkrec-ecapa-voxceleb"
-DEFAULT_SIM_THRESHOLD = 0.42
+DEFAULT_SIM_THRESHOLD = 0.38
 DEFAULT_POOL_ALPHA = 0.75
 SR = 16000
 MAX_DURATION_S = 30.0
@@ -131,6 +131,8 @@ def cluster_and_pool_dialects(
     sim_threshold: Optional[float] = None,
     pool_alpha: float = DEFAULT_POOL_ALPHA,
     center_fallback: bool = False,
+    min_cluster_size: int = 4,
+    absorb_margin: float = 0.14,
 ) -> Dict[str, dict]:
     """Cluster segments by speaker-embedding cosine similarity and pool dialect probabilities per speaker."""
     dur_map = durations or {}
@@ -233,6 +235,35 @@ def cluster_and_pool_dialects(
         active = [cid for cid in active if cid != cb]
         for ck, s_val in new_sims.items():
             sim[(ca, ck) if ca < ck else (ck, ca)] = s_val
+
+    # Tiny-cluster absorption: fold small 1..3-segment splinters into the closest major speaker cluster
+    if (
+        pool_alpha > 0.0
+        and min_cluster_size > 1
+        and n >= max(12, min_cluster_size * 2)
+        and len(clusters) > 1
+    ):
+        major_cids = [cid for cid, idxs in clusters.items() if len(idxs) >= min_cluster_size]
+        minor_cids = [cid for cid, idxs in clusters.items() if len(idxs) < min_cluster_size]
+        if major_cids and minor_cids:
+            absorb_floor = max(0.20, eff_threshold - absorb_margin)
+
+            def _cluster_centroid(idxs: List[int]) -> List[float]:
+                dim = len(unit_embs[0])
+                summed = [sum(unit_embs[idx][d] for idx in idxs) for d in range(dim)]
+                return _unit_vec(summed) or unit_embs[idxs[0]]
+
+            maj_centroids = {cid: _cluster_centroid(clusters[cid]) for cid in major_cids}
+            for mcid in minor_cids:
+                mc_vec = _cluster_centroid(clusters[mcid])
+                best_maj = max(
+                    major_cids,
+                    key=lambda cid: sum(a * b for a, b in zip(mc_vec, maj_centroids[cid])),
+                )
+                best_c_sim = sum(a * b for a, b in zip(mc_vec, maj_centroids[best_maj]))
+                if best_c_sim >= absorb_floor:
+                    clusters[best_maj].extend(clusters[mcid])
+                    del clusters[mcid]
 
     def _cluster_sort_key(idxs: List[int]) -> tuple:
         tot_dur = sum(max(0.5, float(dur_map.get(eligible_sids[i], 3.0) or 3.0)) for i in idxs)
@@ -818,6 +849,14 @@ def run(
         print(f"dialect speaker clusters: {len(clusters)} [{'VoxCeleb' if has_spk else 'Dialect-fallback'}]{stat_str}")
         for line in summarize_dialect_clusters(final_preds, durations=dur_map):
             print(line)
+    d_vc: Dict[str, int] = {}
+    for val in out["dialect"]:
+        sv = str(val).strip()
+        if sv and sv != "UNK":
+            d_vc[sv] = d_vc.get(sv, 0) + 1
+    if d_vc:
+        d_str = ", ".join(f"{k}:{v}" for k, v in sorted(d_vc.items(), key=lambda kv: (-kv[1], kv[0])))
+        print(f"distinct dialects (processed): {len(d_vc)} -> {d_str}")
     print("dialect counts (processed):\n" + out["dialect"].value_counts().to_string())
     if any(str(final_preds[sid]["dialect_raw"]) != str(final_preds[sid]["dialect"]) for sid in out["seg_id"]):
         print("dialect counts (raw):\n" + out["dialect_raw"].value_counts().to_string())

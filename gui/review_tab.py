@@ -72,11 +72,14 @@ class SummaryAuditDialog(QDialog):
         link_str = stats.get("link") or "-"
         chan_str = stats.get("channel") or "-"
         lic_str = stats.get("license") or "-"
-        dom_d = stats.get("dominant_dialect") or "-"
+        dom_d = stats.get("dialect_breakdown") or stats.get("dominant_dialect") or "-"
+        n_dialects = stats.get("distinct_dialects", 0)
+        n_clusters = stats.get("speaker_clusters", 0)
         summary_html = (
             f"<h3>Video Summary: {stats['video_id']}</h3>"
             f"<p><b>Channel:</b> {chan_str} | <b>License:</b> {lic_str} | "
-            f"<b>Dialect:</b> {dom_d} | <b>Source:</b> {link_str}</p>"
+            f"<b>Dialects ({n_dialects}):</b> {dom_d} | <b>Speaker Clusters:</b> {n_clusters} | "
+            f"<b>Source:</b> {link_str}</p>"
             f"<p><b>Duration:</b> {stats['duration_min']} min | "
             f"<b>Speech:</b> {stats['speech_min']} min | "
             f"<b>Music:</b> {stats['music_min']} min | "
@@ -480,14 +483,20 @@ class ReviewTab(QWidget):
         d_row = QHBoxLayout()
         d_row.addWidget(QLabel("Dialect:"))
         self.txt_dialect = QLineEdit()
-        self.txt_dialect.setMaximumWidth(90)
+        self.txt_dialect.setMaximumWidth(80)
         self.btn_dialect = QPushButton("Set")
+        self.btn_dialect.setToolTip("Override dialect for the currently selected segment.")
         self.btn_dialect.clicked.connect(self._set_dialect)
+        self.btn_dialect_cluster = QPushButton("Set Cluster")
+        self.btn_dialect_cluster.setToolTip(
+            "Apply this dialect code to ALL segments in the selected speaker cluster (undoable with Ctrl+Z)."
+        )
+        self.btn_dialect_cluster.clicked.connect(self._set_cluster_dialect)
         self.btn_re_snr = QPushButton("Re-score SNR")
         self.btn_re_asr = QPushButton("Re-run ASR")
         self.btn_re_snr.clicked.connect(self._rescore_snr)
         self.btn_re_asr.clicked.connect(self._rerun_asr)
-        for w in (self.txt_dialect, self.btn_dialect, self.btn_re_snr, self.btn_re_asr):
+        for w in (self.txt_dialect, self.btn_dialect, self.btn_dialect_cluster, self.btn_re_snr, self.btn_re_asr):
             d_row.addWidget(w)
         meta_lay.addLayout(d_row, 3, 3, 1, 2)
         self.lbl_dialect_detail = QLabel("Dialect details: -")
@@ -764,13 +773,18 @@ class ReviewTab(QWidget):
         if filtered and sel_row < 0:
             self._load_item(filtered[0]["item_id"])
         stats = self.project.compute_summary_stats()
+        d_part = (
+            f"  |  Dialects ({stats['distinct_dialects']}): {stats['dialect_breakdown']}"
+            if stats.get("dialect_breakdown")
+            else ""
+        )
         self.lbl_progress.setText(
             f"Showing {len(filtered)} / {len(self.project.items)} items  |  "
             f"Auto-Accepted: {stats['accepted_auto_count']} ({stats['accepted_auto_pct']}%)  |  "
             f"Chosen by Hand: {stats['chosen_by_hand_count']} ({stats['chosen_by_hand_pct']}%)  |  "
             f"Needs Review: {stats['needs_review_count']}  |  "
             f"Difficult: {stats['difficult_count']} ({stats['difficult_pct']}%)  |  "
-            f"Audit Edits: {stats['human_changes_count']}"
+            f"Audit Edits: {stats['human_changes_count']}{d_part}"
         )
 
     def _on_row_selected(self) -> None:
@@ -1049,6 +1063,36 @@ class ReviewTab(QWidget):
         self.project.set_dialect(self._current_id, self.txt_dialect.text())
         self.refresh_table()
         self.project_modified.emit()
+
+    def _set_cluster_dialect(self) -> None:
+        if not self.project or not self._current_id:
+            return
+        it = self.project.find_item(self._current_id)
+        if not it:
+            return
+        cid = str(it.get("dialect_cluster") or "").strip()
+        if not cid:
+            QMessageBox.information(
+                self,
+                "No Speaker Cluster",
+                "This segment does not belong to a speaker cluster yet. Run Step 6b (Dialect) first.",
+            )
+            return
+        try:
+            count = self.project.set_cluster_dialect(cid, self.txt_dialect.text())
+        except Exception as exc:
+            QMessageBox.warning(self, "Set Cluster Dialect", str(exc))
+            return
+        cur_id = self._current_id
+        self.refresh_table()
+        if self.project.find_item(cur_id):
+            self._load_item(cur_id)
+        self.project_modified.emit()
+        QMessageBox.information(
+            self,
+            "Cluster Updated",
+            f"Set dialect to '{self.txt_dialect.text().strip()}' for {count} segment(s) in {cid}.",
+        )
 
     def _save_note(self) -> None:
         if not self.project or not self._current_id:

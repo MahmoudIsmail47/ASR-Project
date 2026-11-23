@@ -1542,6 +1542,36 @@ class CorpusProject:
         it["edited_by"] = self.annotator
         self._log_change("segment", item_id, "override_dialect", "dialect", old, clean_d)
 
+    def set_cluster_dialect(self, cluster_id: str, new_dialect: str) -> int:
+        """Override processed dialect across every segment belonging to speaker cluster_id (keeps dialect_raw)."""
+        cid = (cluster_id or "").strip()
+        clean_d = (new_dialect or "").strip()
+        if not cid:
+            raise ValueError("Selected segment does not belong to a speaker cluster.")
+        if not clean_d:
+            raise ValueError("Dialect code cannot be empty.")
+        targets = [it for it in self.items if str(it.get("dialect_cluster") or "").strip() == cid]
+        if not targets:
+            raise KeyError(f"No segments found in speaker cluster '{cid}'")
+        old_counts: Dict[str, int] = {}
+        for it in targets:
+            od = str(it.get("dialect") or "")
+            old_counts[od] = old_counts.get(od, 0) + 1
+        self._push_undo(f"Set cluster {cid} dialect")
+        for it in targets:
+            it["dialect"] = clean_d
+            it["edited_by"] = self.annotator
+        self._log_change(
+            "cluster",
+            cid,
+            "override_cluster_dialect",
+            "dialect",
+            old_counts,
+            {"dialect": clean_d, "segments": len(targets)},
+        )
+        self.dirty = True
+        return len(targets)
+
     def set_edit_note(self, item_id: str, note: str) -> None:
         it = self.find_item(item_id)
         if not it:
@@ -1632,11 +1662,18 @@ class CorpusProject:
         review_min = self.review_seconds / 60.0
         audio_hours = max(dur_min / 60.0, 1e-6)
         d_counts: Dict[str, int] = {}
+        clusters_seen = set()
         for it in sp_items:
             dc = str(it.get("dialect") or "").strip()
             if dc and dc != "UNK":
                 d_counts[dc] = d_counts.get(dc, 0) + 1
-        dominant_dialect = max(d_counts.items(), key=lambda kv: kv[1])[0] if d_counts else ""
+            cl = str(it.get("dialect_cluster") or "").strip()
+            if cl:
+                clusters_seen.add(cl)
+        sorted_d = sorted(d_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+        dialect_counts = dict(sorted_d)
+        dialect_breakdown = ", ".join(f"{k}: {v}" for k, v in sorted_d)
+        dominant_dialect = sorted_d[0][0] if sorted_d else ""
         return {
             "video_id": self.video_id,
             "title": str(self.meta.get("title") or ""),
@@ -1661,6 +1698,10 @@ class CorpusProject:
             "review_minutes": round(review_min, 1),
             "review_min_per_hour": round(review_min / audio_hours, 1) if dur_min > 0 else 0.0,
             "dominant_dialect": dominant_dialect,
+            "dialect_counts": dialect_counts,
+            "dialect_breakdown": dialect_breakdown,
+            "distinct_dialects": len(dialect_counts),
+            "speaker_clusters": len(clusters_seen),
         }
 
     def export_combined_transcript(
@@ -1736,10 +1777,15 @@ class CorpusProject:
             1 for it in seg_items
             if str(it.get("asr_a", "")).strip() or str(it.get("final_transcript", "")).strip()
         )
-        dialect_count = sum(
-            1 for it in seg_items
-            if str(it.get("dialect", "")).strip()
-        )
+        dialect_count = 0
+        d_counts: Dict[str, int] = {}
+        for it in seg_items:
+            dc = str(it.get("dialect", "")).strip()
+            if dc:
+                dialect_count += 1
+                if dc != "UNK":
+                    d_counts[dc] = d_counts.get(dc, 0) + 1
+        d_sorted = sorted(d_counts.items(), key=lambda kv: (-kv[1], kv[0]))
         return {
             "video_file": vid.name if vid else "",
             "title": str(self.meta.get("title") or ""),
@@ -1749,6 +1795,8 @@ class CorpusProject:
             "snr_count": snr_count,
             "asr_count": asr_count,
             "dialect_count": dialect_count,
+            "distinct_dialects": len(d_sorted),
+            "dialect_breakdown": ", ".join(f"{k}:{v}" for k, v in d_sorted),
         }
 
     def step_completion(self) -> Dict[int, bool]:

@@ -190,7 +190,7 @@ class PipelineTab(QWidget):
         self.spn_dialect_sim.setRange(0.10, 0.90)
         self.spn_dialect_sim.setSingleStep(0.05)
         self.spn_dialect_sim.setDecimals(2)
-        self.spn_dialect_sim.setValue(0.42)
+        self.spn_dialect_sim.setValue(0.38)
         self.spn_dialect_sim.setToolTip(
             "Cosine similarity threshold for grouping segments by speaker (spkrec-ecapa-voxceleb). "
             "Raise (0.50-0.60) if different speakers merge into 1 cluster; lower (0.30-0.35) if one speaker splits. "
@@ -354,6 +354,11 @@ class PipelineTab(QWidget):
         self.cmb_video.blockSignals(False)
 
         st = project.summarize_state()
+        d_str = (
+            f"Dialects ({st['distinct_dialects']}): {st['dialect_breakdown']}"
+            if st.get("dialect_breakdown")
+            else f"Dialect: {st['dialect_count']}"
+        )
         parts = [
             f"Video: {st['video_file'] or 'none'}",
             f"Audio: {'ready' if st['has_audio'] else 'not extracted'}",
@@ -361,7 +366,7 @@ class PipelineTab(QWidget):
             f"Segments: {st['segments_count']}",
             f"SNR: {st['snr_count']}",
             f"ASR: {st['asr_count']}",
-            f"Dialect: {st['dialect_count']}",
+            d_str,
         ]
         title_prefix = f"{st['title']}  |  " if st.get("title") else ""
         self.lbl_folder_state.setText(f"{title_prefix}{' | '.join(parts)}")
