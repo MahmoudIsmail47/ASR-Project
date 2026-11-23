@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 SR = 16000
+VIDEO_EXTS = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v", ".flv", ".ts", ".wmv"}
 REGION_LABELS = ["speech", "music", "silence", "mixed"]
 SEGMENT_LABELS = ["speech", "mixed", "music"]
 SNR_LABELS = ["clean", "noisy"]
@@ -128,16 +129,227 @@ def highlight_word_diffs(text_a: str, text_b: str) -> Tuple[str, str]:
     )
 
 
+def find_video_in_folder(folder: Path) -> Optional[Path]:
+    """Locate the video file inside folder (respecting meta.json and renamed filenames)."""
+    folder = Path(folder)
+    if not folder.is_dir():
+        return None
+    meta_path = folder / "meta.json"
+    if meta_path.is_file():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            vp = meta.get("video_path")
+            if vp:
+                p = Path(vp)
+                if p.is_file() and p.suffix.lower() in VIDEO_EXTS:
+                    return p
+                rel = folder / p.name
+                if rel.is_file() and rel.suffix.lower() in VIDEO_EXTS:
+                    return rel
+        except Exception:
+            pass
+
+    named = [
+        p for p in folder.glob("video.*")
+        if p.is_file() and p.suffix.lower() in VIDEO_EXTS
+    ]
+    if named:
+        named.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        return named[0]
+
+    any_vid = [
+        p for p in folder.iterdir()
+        if p.is_file() and p.suffix.lower() in VIDEO_EXTS
+    ]
+    if any_vid:
+        any_vid.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        return any_vid[0]
+    return None
+
+
 def discover_videos(data_root: Path = Path("data")) -> List[Path]:
-    """List video folders under data_root containing audio.wav or meta.json."""
+    """List video project folders under data_root containing video, audio, metadata, or saved CSVs."""
     root = Path(data_root)
     if not root.is_dir():
         return []
-    found = [
-        p for p in sorted(root.iterdir())
-        if p.is_dir() and ((p / "audio.wav").is_file() or (p / "meta.json").is_file())
-    ]
+    found = []
+    markers = ("audio.wav", "meta.json", "corpus.csv", "audio_segments.csv", "audio_regions.csv")
+    for p in sorted(root.iterdir()):
+        if not p.is_dir() or p.name.startswith("."):
+            continue
+        if any((p / fn).is_file() for fn in markers) or find_video_in_folder(p) is not None:
+            found.append(p)
     return found
+
+
+_WIN_RESERVED_NAMES = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+_INVALID_NAME_CHARS = set('<>:"/\\|?*')
+
+
+def validate_video_name(name: str) -> str:
+    """Validate and normalize a folder/video name across Windows and Linux filesystems."""
+    clean = (name or "").strip().rstrip(". ")
+    if not clean or clean in (".", ".."):
+        raise ValueError("Video/folder name cannot be empty or '.' / '..'.")
+    if any(ord(ch) < 32 or ch in _INVALID_NAME_CHARS for ch in clean):
+        raise ValueError('Name contains illegal characters (< > : " / \\ | ? *).')
+    if clean.split(".", 1)[0].upper() in _WIN_RESERVED_NAMES:
+        raise ValueError(f"'{clean}' is a reserved system filename.")
+    return clean
+
+
+def rename_video_project(video_dir: Path, new_name: str) -> Path:
+    """Rename a video project folder, video file, meta.json, and any saved segments/CSVs/caches."""
+    clean_name = validate_video_name(new_name)
+    old_dir = Path(video_dir).resolve()
+    if not old_dir.is_dir():
+        raise FileNotFoundError(f"Folder not found: {old_dir}")
+
+    meta_path_pre = old_dir / "meta.json"
+    meta_pre: dict = {}
+    if meta_path_pre.is_file():
+        try:
+            meta_pre = json.loads(meta_path_pre.read_text(encoding="utf-8"))
+        except Exception:
+            meta_pre = {}
+    old_id = str(meta_pre.get("video_id") or old_dir.name)
+
+    new_dir = old_dir.parent / clean_name
+    if old_dir.name != clean_name:
+        if new_dir.exists():
+            is_same = False
+            try:
+                is_same = new_dir.samefile(old_dir)
+            except OSError:
+                is_same = False
+            if not is_same:
+                raise FileExistsError(f"A folder named '{clean_name}' already exists in {old_dir.parent}.")
+            tmp_dir = old_dir.parent / f".tmp_rename_{old_dir.name}"
+            idx = 0
+            while tmp_dir.exists():
+                idx += 1
+                tmp_dir = old_dir.parent / f".tmp_rename_{old_dir.name}_{idx}"
+            old_dir.rename(tmp_dir)
+            tmp_dir.rename(new_dir)
+        else:
+            old_dir.rename(new_dir)
+    else:
+        new_dir = old_dir
+
+    # Rename primary video file & info.json sidecar if present
+    old_vid = find_video_in_folder(new_dir)
+    new_vid: Optional[Path] = old_vid
+    if old_vid is not None and old_vid.parent == new_dir:
+        old_stem = old_vid.stem
+        target_vid = new_dir / f"{clean_name}{old_vid.suffix}"
+        if old_vid.name != target_vid.name:
+            if target_vid.exists():
+                try:
+                    same_v = target_vid.samefile(old_vid)
+                except OSError:
+                    same_v = False
+                if same_v:
+                    tmp_vid = new_dir / f".tmp_{target_vid.name}"
+                    old_vid.rename(tmp_vid)
+                    tmp_vid.rename(target_vid)
+                else:
+                    target_vid = old_vid
+            else:
+                old_vid.rename(target_vid)
+        new_vid = target_vid
+
+        info_sidecar = new_dir / f"{old_stem}.info.json"
+        target_sidecar = new_dir / f"{clean_name}.info.json"
+        if info_sidecar.is_file() and info_sidecar.name != target_sidecar.name and not target_sidecar.exists():
+            info_sidecar.rename(target_sidecar)
+
+    # Update and save meta.json immediately
+    meta_path = new_dir / "meta.json"
+    meta = dict(meta_pre)
+    if meta_path.is_file():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    if old_id != clean_name and not meta.get("original_video_id"):
+        meta["original_video_id"] = old_id
+    meta["video_id"] = clean_name
+    meta["out_dir"] = str(new_dir)
+    if new_vid is not None:
+        meta["video_path"] = str(new_vid)
+    meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # Retarget saved segment WAVs, TXTs, CSVs, and ASR cache when video_id changed
+    if old_id != clean_name:
+        old_prefix = f"{old_id}_"
+        new_prefix = f"{clean_name}_"
+
+        def _retarget_id(val: str) -> str:
+            if val == old_id:
+                return clean_name
+            if val.startswith(old_prefix):
+                return new_prefix + val[len(old_prefix):]
+            return val
+
+        def _retarget_file(val: str) -> str:
+            if val.startswith(old_prefix):
+                return new_prefix + val[len(old_prefix):]
+            return val
+
+        seg_dir = new_dir / "audio_segments"
+        if seg_dir.is_dir():
+            for p in list(seg_dir.iterdir()):
+                if p.is_file() and p.name.startswith(old_prefix):
+                    dst = seg_dir / (new_prefix + p.name[len(old_prefix):])
+                    if not dst.exists():
+                        p.rename(dst)
+
+        csv_names = ["audio_segments.csv", "audio_snr.csv", "audio_asr.csv", "audio_dialect.csv", "corpus.csv"]
+        old_final = new_dir / f"{old_id}_corpus_final.csv"
+        if old_final.is_file():
+            csv_names.append(old_final.name)
+
+        for cname in csv_names:
+            cpath = new_dir / cname
+            if not cpath.is_file():
+                continue
+            with open(cpath, newline="", encoding="utf-8") as f:
+                reader = csv.DictReader(f)
+                cols = list(reader.fieldnames or [])
+                rows = list(reader)
+            if not cols:
+                continue
+            for r in rows:
+                if "video_id" in r:
+                    r["video_id"] = clean_name
+                for id_col in ("seg_id", "item_id"):
+                    if id_col in r and r[id_col]:
+                        r[id_col] = _retarget_id(str(r[id_col]))
+                if "file" in r and r["file"]:
+                    r["file"] = _retarget_file(str(r["file"]))
+            _write_csv_dicts(cpath, rows, cols)
+
+        if old_final.is_file():
+            new_final = new_dir / f"{clean_name}_corpus_final.csv"
+            if not new_final.exists():
+                old_final.rename(new_final)
+
+        cache_path = new_dir / "audio_asr_cache.json"
+        if cache_path.is_file():
+            try:
+                cdata = json.loads(cache_path.read_text(encoding="utf-8"))
+                for sec in ("asr_a", "asr_b", "dialect"):
+                    if isinstance(cdata.get(sec), dict):
+                        cdata[sec] = {_retarget_id(str(k)): v for k, v in cdata[sec].items()}
+                cache_path.write_text(json.dumps(cdata, ensure_ascii=False, indent=2), encoding="utf-8")
+            except Exception:
+                pass
+
+    return new_dir
 
 
 def _read_csv_dicts(path: Path) -> List[dict]:
@@ -919,4 +1131,26 @@ class CorpusProject:
             "csv_path": str(csv_path),
             "txt_count": txt_written,
             "stats": self.compute_summary_stats(),
+        }
+
+    def summarize_state(self) -> dict:
+        """Return compact counts of video, audio, regions, segments, SNR, and ASR saved on disk."""
+        vid = find_video_in_folder(self.video_dir)
+        seg_items = [it for it in self.items if it.get("source") == "segment"]
+        snr_count = sum(
+            1 for it in seg_items
+            if str(it.get("snr_combined_db", "")) != "" or str(it.get("snr_label", "")) != ""
+        )
+        asr_count = sum(
+            1 for it in seg_items
+            if str(it.get("asr_a", "")).strip() or str(it.get("final_transcript", "")).strip()
+        )
+        return {
+            "video_file": vid.name if vid else "",
+            "title": str(self.meta.get("title") or ""),
+            "has_audio": self.wav_path.is_file(),
+            "regions_count": len(self.regions),
+            "segments_count": len(seg_items),
+            "snr_count": snr_count,
+            "asr_count": asr_count,
         }

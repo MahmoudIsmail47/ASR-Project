@@ -7,8 +7,10 @@ from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QLineEdit,
     QMainWindow,
@@ -27,7 +29,7 @@ from gui.regions_tab import RegionsTab
 from gui.review_tab import ReviewTab
 from gui.setup_tab import SetupTab
 from gui.theme import apply_theme, set_prop
-from project_state import CorpusProject, discover_videos
+from project_state import CorpusProject, discover_videos, rename_video_project
 
 
 class MainWindow(QMainWindow):
@@ -95,10 +97,13 @@ class MainWindow(QMainWindow):
         set_prop(lbl_vid, "muted", "true")
         bar.addWidget(lbl_vid)
         self.cmb_project = QComboBox()
-        self.cmb_project.setMinimumWidth(280)
+        self.cmb_project.setMinimumWidth(260)
         self.cmb_project.currentIndexChanged.connect(self._on_project_combo_changed)
         bar.addWidget(self.cmb_project, 1)
 
+        self.btn_open_folder = QPushButton("Open Folder...")
+        self.btn_rename = QPushButton("Rename")
+        self.btn_rename.setEnabled(False)
         self.btn_undo = QPushButton("Undo")
         self.btn_redo = QPushButton("Redo")
         self.btn_undo.setEnabled(False)
@@ -111,6 +116,8 @@ class MainWindow(QMainWindow):
         self.btn_pause_timer = QPushButton("Pause Timer")
         self.lbl_dirty = QLabel("")
 
+        self.btn_open_folder.clicked.connect(self._open_folder_dialog)
+        self.btn_rename.clicked.connect(self._rename_active_project)
         self.btn_undo.clicked.connect(self._undo_project_edit)
         self.btn_redo.clicked.connect(self._redo_project_edit)
         self.btn_reload.clicked.connect(lambda: self.refresh_video_list(preserve_current=True))
@@ -118,8 +125,8 @@ class MainWindow(QMainWindow):
         self.btn_pause_timer.clicked.connect(self._toggle_timer)
 
         for w in (
-            self.btn_undo, self.btn_redo, self.btn_reload, self.btn_save,
-            self.lbl_timer, self.btn_pause_timer, self.lbl_dirty,
+            self.btn_open_folder, self.btn_rename, self.btn_undo, self.btn_redo,
+            self.btn_reload, self.btn_save, self.lbl_timer, self.btn_pause_timer, self.lbl_dirty,
         ):
             bar.addWidget(w)
         root.addWidget(top_card)
@@ -148,6 +155,8 @@ class MainWindow(QMainWindow):
             lambda mode: self.pipeline_tab.sync_environment(None, device_mode=mode)
         )
         self.pipeline_tab.project_ready.connect(self._on_pipeline_project_ready)
+        self.pipeline_tab.project_selected.connect(self._on_project_selected_from_pipeline)
+        self.pipeline_tab.rename_requested.connect(self._rename_active_project)
         self.pipeline_tab.pipeline_completed.connect(self._on_pipeline_completed)
         self.regions_tab.project_modified.connect(self._on_project_modified_from_regions)
         self.review_tab.project_modified.connect(self._on_project_modified_from_review)
@@ -170,6 +179,9 @@ class MainWindow(QMainWindow):
         chosen = self.cmb_project.currentData()
         if chosen:
             self.load_project(Path(chosen))
+        else:
+            self.btn_rename.setEnabled(False)
+            self.pipeline_tab.sync_selected_project(None)
 
     def load_project(self, video_dir: Path) -> None:
         if self.project and self.project.dirty and str(self.project.video_dir) != str(video_dir):
@@ -183,8 +195,18 @@ class MainWindow(QMainWindow):
                 self.project.save()
 
         self.project = CorpusProject(video_dir, annotator=self.txt_annotator.text())
+        self.cmb_project.blockSignals(True)
+        idx = self.cmb_project.findData(str(self.project.video_dir))
+        if idx < 0:
+            self.cmb_project.addItem(self.project.video_dir.name, str(self.project.video_dir))
+            idx = self.cmb_project.count() - 1
+        self.cmb_project.setCurrentIndex(idx)
+        self.cmb_project.blockSignals(False)
+
+        self.btn_rename.setEnabled(True)
         self.regions_tab.set_project(self.project)
         self.review_tab.set_project(self.project)
+        self.pipeline_tab.sync_selected_project(self.project)
         self._sync_dirty_badge()
         self._sync_history_buttons()
         self._update_timer_label()
@@ -193,6 +215,45 @@ class MainWindow(QMainWindow):
         vdir = self.cmb_project.itemData(idx)
         if vdir:
             self.load_project(Path(vdir))
+
+    def _open_folder_dialog(self) -> None:
+        start_dir = str(env_manager.get_app_root() / "data")
+        chosen = QFileDialog.getExistingDirectory(self, "Select Video Folder", start_dir)
+        if chosen:
+            self.refresh_video_list(select_dir=chosen)
+
+    def _rename_active_project(self) -> None:
+        if not self.project:
+            QMessageBox.information(self, "No Video Selected", "Select or download a video folder first.")
+            return
+        cur_name = self.project.video_dir.name
+        new_name, ok = QInputDialog.getText(
+            self,
+            "Rename Video & Folder",
+            "New video and folder name:",
+            QLineEdit.Normal,
+            cur_name,
+        )
+        if not ok:
+            return
+        new_name = new_name.strip()
+        if not new_name or new_name == cur_name:
+            return
+        self.regions_tab._stop_playback()
+        self.review_tab._stop_playback()
+        if self.project.dirty:
+            self.project.save()
+        try:
+            new_dir = rename_video_project(self.project.video_dir, new_name)
+        except Exception as exc:
+            QMessageBox.warning(self, "Rename Failed", str(exc))
+            return
+        self.project.dirty = False
+        self.pipeline_tab.refresh_videos(select_dir=str(new_dir))
+        self.refresh_video_list(select_dir=str(new_dir))
+
+    def _on_project_selected_from_pipeline(self, vdir: str) -> None:
+        self.load_project(Path(vdir))
 
     def _on_pipeline_project_ready(self, vdir: str) -> None:
         self.refresh_video_list(select_dir=vdir)

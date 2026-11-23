@@ -31,6 +31,14 @@ def find_video(folder: Path) -> Path:
         candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
         return candidates[0]
 
+    any_vid = [
+        p for p in folder.iterdir()
+        if p.is_file() and p.suffix.lower() in VIDEO_EXTS
+    ]
+    if any_vid:
+        any_vid.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        return any_vid[0]
+
     raise FileNotFoundError(f"No video file found in {folder}")
 
 

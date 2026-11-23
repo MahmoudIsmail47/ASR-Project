@@ -33,7 +33,9 @@ from PySide6.QtCore import Qt, Signal
 class PipelineTab(QWidget):
     """Run Steps 1-6 inside .venv sequentially."""
 
-    project_ready = Signal(str)  # emits selected/created video folder path
+    project_ready = Signal(str)  # emits selected/created video folder path & switches tab
+    project_selected = Signal(str)  # emits selected folder in-place without switching tab
+    rename_requested = Signal()
     pipeline_completed = Signal(str, list)  # emits (video_dir, completed_steps)
 
     def __init__(self, get_env_info_cb=None, get_device_cb=None, parent=None) -> None:
@@ -75,16 +77,25 @@ class PipelineTab(QWidget):
 
         src_lay.addWidget(QLabel("Active Video Folder:"), 1, 0)
         self.cmb_video = QComboBox()
+        self.cmb_video.currentIndexChanged.connect(self._on_video_combo_changed)
         src_lay.addWidget(self.cmb_video, 1, 1)
         browse_row = QHBoxLayout()
         self.btn_browse = QPushButton("Browse...")
+        self.btn_rename = QPushButton("Rename...")
         self.btn_open_tab = QPushButton("Open in Review / Spectrogram")
         set_prop(self.btn_open_tab, "variant", "primary")
         self.btn_browse.clicked.connect(self._browse_folder)
+        self.btn_rename.clicked.connect(self.rename_requested.emit)
         self.btn_open_tab.clicked.connect(self._emit_selected)
         browse_row.addWidget(self.btn_browse)
+        browse_row.addWidget(self.btn_rename)
         browse_row.addWidget(self.btn_open_tab)
         src_lay.addLayout(browse_row, 1, 2)
+
+        self.lbl_folder_state = QLabel("No video folder selected.")
+        set_prop(self.lbl_folder_state, "muted", "true")
+        self.lbl_folder_state.setWordWrap(True)
+        src_lay.addWidget(self.lbl_folder_state, 2, 0, 1, 3)
         root.addWidget(src_box)
 
         # Pipeline Options + Compute Device + VRAM Check
@@ -263,21 +274,57 @@ class PipelineTab(QWidget):
     def refresh_videos(self, select_dir: Optional[str] = None) -> None:
         data_root = env_manager.get_app_root() / "data"
         dirs = discover_videos(data_root)
+        self.cmb_video.blockSignals(True)
         self.cmb_video.clear()
         for d in dirs:
             self.cmb_video.addItem(f"{d.name}  ({d})", str(d))
         if select_dir:
-            idx = self.cmb_video.findData(str(Path(select_dir)))
-            if idx >= 0:
-                self.cmb_video.setCurrentIndex(idx)
+            target = str(Path(select_dir))
+            idx = self.cmb_video.findData(target)
+            if idx < 0:
+                self.cmb_video.addItem(f"{Path(target).name}  ({target})", target)
+                idx = self.cmb_video.count() - 1
+            self.cmb_video.setCurrentIndex(idx)
+        self.cmb_video.blockSignals(False)
+
+    def sync_selected_project(self, project) -> None:
+        """Keep Pipeline tab dropdown & status readout synced with the loaded project."""
+        if project is None:
+            self.lbl_folder_state.setText("No video folder selected.")
+            self.btn_rename.setEnabled(False)
+            return
+        target = str(project.video_dir)
+        self.cmb_video.blockSignals(True)
+        idx = self.cmb_video.findData(target)
+        if idx < 0:
+            self.refresh_videos(select_dir=target)
+        else:
+            self.cmb_video.setCurrentIndex(idx)
+        self.cmb_video.blockSignals(False)
+
+        st = project.summarize_state()
+        parts = [
+            f"Video: {st['video_file'] or 'none'}",
+            f"Audio: {'ready' if st['has_audio'] else 'not extracted'}",
+            f"Regions: {st['regions_count']}",
+            f"Segments: {st['segments_count']}",
+            f"SNR: {st['snr_count']}",
+            f"ASR: {st['asr_count']}",
+        ]
+        title_prefix = f"{st['title']}  |  " if st.get("title") else ""
+        self.lbl_folder_state.setText(f"{title_prefix}{' | '.join(parts)}")
+        self.btn_rename.setEnabled(True)
+
+    def _on_video_combo_changed(self, idx: int) -> None:
+        vdir = self.cmb_video.itemData(idx)
+        if vdir:
+            self.project_selected.emit(str(vdir))
 
     def _browse_folder(self) -> None:
         chosen = QFileDialog.getExistingDirectory(self, "Select Video Folder", str(env_manager.get_app_root() / "data"))
         if chosen:
-            if self.cmb_video.findData(chosen) < 0:
-                self.cmb_video.addItem(f"{Path(chosen).name}  ({chosen})", chosen)
-            self.cmb_video.setCurrentIndex(self.cmb_video.findData(chosen))
-            self.project_ready.emit(chosen)
+            self.refresh_videos(select_dir=chosen)
+            self.project_selected.emit(chosen)
 
     def _emit_selected(self) -> None:
         vdir = self.cmb_video.currentData()
@@ -286,8 +333,8 @@ class PipelineTab(QWidget):
 
     def _set_busy(self, busy: bool) -> None:
         for b in (
-            self.btn_download, self.btn_run_all, self.btn_run_2, self.btn_run_3,
-            self.btn_run_4, self.btn_run_5, self.btn_run_6,
+            self.btn_download, self.btn_rename, self.btn_run_all, self.btn_run_2,
+            self.btn_run_3, self.btn_run_4, self.btn_run_5, self.btn_run_6,
         ):
             b.setEnabled(not busy)
         self.btn_cancel.setEnabled(busy)
@@ -424,6 +471,8 @@ class PipelineTab(QWidget):
             mp.unlink(missing_ok=True)
         self.refresh_videos(select_dir=vdir)
         if ok and vdir:
+            if 1 in steps:
+                self.txt_url.clear()
             self.pipeline_completed.emit(vdir, steps)
         elif not ok:
             QMessageBox.warning(self, "Pipeline Error", msg)
