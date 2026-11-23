@@ -43,6 +43,7 @@ from project_state import (
     compute_all_videos_summary,
     expand_dialect_name,
     export_summary_table_csv,
+    find_next_asr_index,
     format_dialect_cell,
     format_dialect_tooltip,
     highlight_word_diffs,
@@ -587,11 +588,11 @@ class ReviewTab(QWidget):
         self.lbl_diff_status = QLabel("")
         set_prop(self.lbl_diff_status, "muted", "true")
         self.btn_prev_seg = QPushButton("<< Prev Segment")
-        self.btn_prev_seg.setToolTip("Go to previous segment in the filtered list (Alt+Left)")
+        self.btn_prev_seg.setToolTip("Go to previous ASR-transcribed segment, skipping non-ASR rows (Alt+Left)")
         self.btn_prev_seg.clicked.connect(lambda: self._step_segment(-1))
         self.btn_next_seg = QPushButton("Next Segment >>")
         set_prop(self.btn_next_seg, "variant", "primary")
-        self.btn_next_seg.setToolTip("Move to next segment in the filtered list (Alt+Right)")
+        self.btn_next_seg.setToolTip("Move to next ASR-transcribed segment, skipping non-ASR rows (Alt+Right)")
         self.btn_next_seg.clicked.connect(lambda: self._step_segment(1))
         save_row.addWidget(self.btn_save_edit)
         save_row.addWidget(self.btn_reset_diffs)
@@ -896,8 +897,8 @@ class ReviewTab(QWidget):
             )
         if cur_row < 0:
             cur_row = 0
-        target = max(0, min(len(self._filtered_items) - 1, cur_row + delta))
-        if target == cur_row and self.table.currentRow() == target:
+        target = find_next_asr_index(self._filtered_items, cur_row, delta)
+        if target is None or (target == cur_row and self.table.currentRow() == target):
             return
         self._stop_playback()
         self.table.selectRow(target)

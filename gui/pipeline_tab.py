@@ -185,9 +185,22 @@ class PipelineTab(QWidget):
         self.cmb_device.addItem("CPU", "cpu")
         opt_lay.addWidget(self.cmb_device, 3, 3)
 
+        opt_lay.addWidget(QLabel("Speaker Cluster Sim:"), 3, 4)
+        self.spn_dialect_sim = QDoubleSpinBox()
+        self.spn_dialect_sim.setRange(0.10, 0.90)
+        self.spn_dialect_sim.setSingleStep(0.05)
+        self.spn_dialect_sim.setDecimals(2)
+        self.spn_dialect_sim.setValue(0.42)
+        self.spn_dialect_sim.setToolTip(
+            "Cosine similarity threshold for grouping segments by speaker (spkrec-ecapa-voxceleb). "
+            "Raise (0.50-0.60) if different speakers merge into 1 cluster; lower (0.30-0.35) if one speaker splits. "
+            "Re-running Step 6b re-clusters instantly from cache."
+        )
+        opt_lay.addWidget(self.spn_dialect_sim, 3, 5)
+
         self.lbl_hw_detected = QLabel("Hardware: probing...")
         set_prop(self.lbl_hw_detected, "muted", "true")
-        opt_lay.addWidget(self.lbl_hw_detected, 3, 4, 1, 2)
+        opt_lay.addWidget(self.lbl_hw_detected, 4, 0, 1, 6)
 
         # Live VRAM Check Banner
         self.vram_frame = QFrame()
@@ -199,7 +212,7 @@ class PipelineTab(QWidget):
         self.lbl_vram_check = QLabel("Evaluating VRAM and compute device...")
         self.lbl_vram_check.setWordWrap(True)
         vf_lay.addWidget(self.lbl_vram_check)
-        opt_lay.addWidget(self.vram_frame, 4, 0, 1, 6)
+        opt_lay.addWidget(self.vram_frame, 5, 0, 1, 6)
 
         self.cmb_device.currentIndexChanged.connect(self._update_vram_banner)
         self.spn_bs.valueChanged.connect(self._update_vram_banner)
@@ -581,6 +594,7 @@ class PipelineTab(QWidget):
             "wdiff": int(self.spn_wdiff.value()),
             "batch_size": int(self.spn_bs.value()),
             "load_in_4bit": self.chk_4bit.isChecked(),
+            "dialect_sim": float(self.spn_dialect_sim.value()),
         }
         runner_code = (
             "import json, sys\n"
@@ -639,7 +653,7 @@ class PipelineTab(QWidget):
             "    import dialect\n"
             "    print('__STEP_START__:7', flush=True)\n"
             "    print('=== STEP 6b: Arabic Dialect Tagging & Clustering ===', flush=True)\n"
-            "    dialect.run(wav, device=cfg['device'], cluster=True)\n"
+            "    dialect.run(wav, device=cfg['device'], cluster=True, sim_threshold=cfg['dialect_sim'])\n"
             "    print(f'__STEP_DONE__:7:{vdir}', flush=True)\n"
             "print('PIPELINE FINISHED:', vdir, flush=True)\n"
         )

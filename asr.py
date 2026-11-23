@@ -14,10 +14,13 @@ import soundfile as sf
 import torch
 from tqdm import tqdm
 
+import dialect
 from dialect import (
     CACHE_SCHEMA_VERSION as DIALECT_CACHE_VERSION,
     DEFAULT_MODEL as DEFAULT_DIALECT_MODEL,
+    DEFAULT_SIM_THRESHOLD as DEFAULT_DIALECT_SIM_THRESHOLD,
     DIALECT_COLS,
+    SPEAKER_EMBED_REPO as DEFAULT_SPEAKER_EMBED_MODEL,
     Adi20DialectTagger,
     cluster_and_pool_dialects,
 )
@@ -1216,46 +1219,37 @@ def run(
         finally:
             backend_b.unload()
 
-    # Pass 3: Arabic dialect tagging (NADI-26 ECAPA-TDNN) -> unload to free VRAM
+    # Pass 3: Arabic dialect tagging (NADI-26 ECAPA-TDNN + VoxCeleb speaker clustering)
     dialect_preds: Dict[str, dict] = {}
     if run_dialect:
         d_cache_path = Path(f"{stem}_dialect_cache.json")
-        if d_cache_path.is_file() and not force:
-            dc = json.loads(d_cache_path.read_text(encoding="utf-8"))
-            if dc.get("model") == dialect_model and dc.get("schema_version") == DIALECT_CACHE_VERSION:
-                dialect_preds = dict(dc.get("preds", {}))
-        missing_d = [sid for sid in df_in["seg_id"] if sid not in dialect_preds]
-        if missing_d:
-            tagger = Adi20DialectTagger(repo_id=dialect_model, device=dev)
-            try:
-                for idx, sid in enumerate(tqdm(missing_d, desc="Dialect"), start=1):
-                    try:
-                        dialect_preds[sid] = tagger.predict_file(seg_paths[sid], return_details=True)
-                    except TypeError:
-                        dialect_preds[sid] = tagger.predict_file(seg_paths[sid])
-                    if idx % 20 == 0 or idx == len(missing_d):
-                        d_cache_path.write_text(
-                            json.dumps(
-                                {
-                                    "model": dialect_model,
-                                    "schema_version": DIALECT_CACHE_VERSION,
-                                    "preds": dialect_preds,
-                                },
-                                ensure_ascii=False,
-                                indent=2,
-                            ),
-                            encoding="utf-8",
-                        )
-            finally:
-                tagger.unload()
+        dialect_preds = dialect.collect_dialect_predictions(
+            df=df_in,
+            wav=wav,
+            seg_dir=seg_dir,
+            seg_paths=seg_paths,
+            repo_id=dialect_model,
+            speaker_model=DEFAULT_SPEAKER_EMBED_MODEL,
+            device=dev,
+            cache_path=d_cache_path,
+            force=force,
+            use_speaker_embed=True,
+            tagger_cls=Adi20DialectTagger,
+        )
 
     dur_map = {
         r.seg_id: max(0.0, float(r.end) - float(r.start))
         for r in df_in.itertuples()
         if hasattr(r, "start") and hasattr(r, "end")
     }
+    qual_map = dialect._extract_quality_map(df_in)
     dialect_final = (
-        cluster_and_pool_dialects(dialect_preds, durations=dur_map)
+        cluster_and_pool_dialects(
+            dialect_preds,
+            durations=dur_map,
+            qualities=qual_map,
+            sim_threshold=DEFAULT_DIALECT_SIM_THRESHOLD,
+        )
         if run_dialect
         else {}
     )

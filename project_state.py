@@ -806,6 +806,38 @@ def _write_csv_dicts(path: Path, rows: List[dict], cols: List[str]) -> None:
             writer.writerow({c: r.get(c, "") for c in cols})
 
 
+def item_has_asr(item: dict) -> bool:
+    """Return True if ASR was applied to this segment (skips music/silence/no_asr and un-run rows)."""
+    if not isinstance(item, dict):
+        return False
+    status = str(item.get("status") or "").strip().lower()
+    label = str(item.get("label") or "").strip().lower()
+    if status == "no_asr" or label in ("music", "silence"):
+        return False
+    for k in ("asr_a", "asr_b", "final_transcript", "asr_model_a", "asr_model_b"):
+        if str(item.get(k) or "").strip():
+            return True
+    return False
+
+
+def find_next_asr_index(items: List[dict], cur_idx: int, delta: int) -> Optional[int]:
+    """Find next/prev index skipping rows where ASR wasn't applied (falls back if no ASR rows exist)."""
+    n = len(items)
+    if n == 0:
+        return None
+    step = 1 if delta >= 0 else -1
+    has_any_asr = any(item_has_asr(it) for it in items)
+    if has_any_asr:
+        i = cur_idx + step
+        while 0 <= i < n:
+            if item_has_asr(items[i]):
+                return i
+            i += step
+        return None
+    target = max(0, min(n - 1, cur_idx + step))
+    return target
+
+
 def compute_region_window_start(
     reg_start: float,
     reg_end: float,
