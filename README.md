@@ -49,15 +49,9 @@ python verify_audio.py data/VIDEO_ID
 
 # Step 3: Label speech / music / silence / mixed regions (auto-uses CUDA if available)
 python regions.py data/VIDEO_ID/audio.wav
-# Optional visual inspection:
-python overview.py data/VIDEO_ID/audio.wav
-python plot_check.py data/VIDEO_ID/audio.wav 0 120
 
 # Step 4: Cut speech and mixed regions into 5-15 s segments at real pauses
 python segment.py data/VIDEO_ID/audio.wav
-# Optional verification & cut-point audio export (start and end cuts):
-python check_segments.py data/VIDEO_ID/audio.wav --export 20
-python plot_segments.py data/VIDEO_ID/audio.wav 120 60
 
 # Step 5: Compute segment SNR (VAD-Energy + WADA-SNR + torchaudio SQUIM)
 python snr.py data/VIDEO_ID/audio.wav --threshold 20.0
