@@ -489,6 +489,16 @@ def _build_qwen3_config_from_thinker(raw_cfg: dict, config_cls):
     else:
         tx.pop("model_type", None)
 
+    for rk in ("rope_scaling", "rope_parameters"):
+        rp = tx.get(rk)
+        if isinstance(rp, dict):
+            rtype = rp.get("rope_type") or rp.get("type") or "default"
+            if rtype == "default":
+                cleaned = dict(rp)
+                for bad_k in ("mrope_interleaved", "interleaved", "mrope_section"):
+                    cleaned.pop(bad_k, None)
+                tx[rk] = cleaned
+
     if probe_ac is not None:
         for k_a, k_b in (
             ("encoder_layers", "num_hidden_layers"),
@@ -588,6 +598,137 @@ def _prepare_qwen3_inputs(processor, audio_arr: np.ndarray, wav_path: Path, lang
             return processor(text=[prompt], audios=[audio_arr], sampling_rate=SR, return_tensors="pt")
         except TypeError:
             return processor(audio_arr, sampling_rate=SR, return_tensors="pt")
+
+
+def _qwen3_feat_output_length(feat_len: int, n_window: int = 50) -> int:
+    """Compute Qwen3ASREncoder output token count after 3x stride-2 CNN downsampling per chunk."""
+    if feat_len <= 0:
+        return 0
+    chunk = max(1, int(n_window) * 2)
+
+    def _conv3(n: int) -> int:
+        if n <= 0:
+            return 0
+        for _ in range(3):
+            n = (n - 1) // 2 + 1
+        return n
+
+    return (feat_len // chunk) * _conv3(chunk) + _conv3(feat_len % chunk)
+
+
+def _align_qwen3_inputs(inputs: dict, model) -> dict:
+    """Pad mel features/masks to a multiple of 2*n_window and sync audio placeholder token count."""
+    out = dict(inputs)
+    feat = out.get("input_features")
+
+    if "input_features_mask" not in out or out["input_features_mask"] is None:
+        if out.get("feature_attention_mask") is not None:
+            out["input_features_mask"] = out.pop("feature_attention_mask")
+        elif (
+            feat is not None
+            and hasattr(feat, "shape")
+            and len(feat.shape) >= 2
+            and hasattr(torch, "ones")
+            and hasattr(torch, "long")
+        ):
+            out["input_features_mask"] = torch.ones((feat.shape[0], feat.shape[-1]), dtype=torch.long)
+    out.pop("feature_attention_mask", None)
+
+    cfg = getattr(model, "config", None)
+    ac = getattr(cfg, "audio_config", None)
+    n_window = int(getattr(ac, "n_window", 50) or 50)
+    multiple = max(1, n_window * 2)
+    f_pad = getattr(getattr(torch, "nn", None), "functional", None)
+
+    mask = out.get("input_features_mask")
+    unpadded_len: Optional[int] = None
+    if mask is not None and hasattr(mask, "sum"):
+        try:
+            s_val = mask.sum(dim=-1)
+            unpadded_len = int(s_val[0].item() if hasattr(s_val[0], "item") else s_val[0])
+        except Exception:
+            unpadded_len = None
+
+    if feat is not None and hasattr(feat, "shape") and len(feat.shape) >= 2:
+        cur_len = int(feat.shape[-1])
+        if unpadded_len is None:
+            unpadded_len = cur_len
+        pad_len = (multiple - (cur_len % multiple)) % multiple
+        target_len = cur_len
+        if pad_len > 0 and f_pad is not None and hasattr(f_pad, "pad"):
+            feat = f_pad.pad(feat, (0, pad_len), value=0.0)
+            out["input_features"] = feat
+            target_len = cur_len + pad_len
+        if mask is not None and hasattr(mask, "shape") and len(mask.shape) >= 1 and f_pad is not None and hasattr(f_pad, "pad"):
+            m_pad = target_len - int(mask.shape[-1])
+            if m_pad > 0:
+                mask = f_pad.pad(mask, (0, m_pad), value=0)
+                out["input_features_mask"] = mask
+
+    ids = out.get("input_ids")
+    if (
+        ids is not None
+        and hasattr(ids, "shape")
+        and len(ids.shape) == 2
+        and ids.shape[0] == 1
+        and hasattr(torch, "cat")
+        and hasattr(torch, "full")
+        and hasattr(torch, "ones")
+    ):
+        audio_token_id = getattr(cfg, "audio_token_id", None)
+        if audio_token_id is None:
+            audio_token_id = getattr(cfg, "audio_token_index", None)
+        if audio_token_id is not None:
+            expected_n: Optional[int] = None
+            mask_now = out.get("input_features_mask")
+            feat_lens_tensor = None
+            if mask_now is not None and hasattr(mask_now, "sum"):
+                try:
+                    feat_lens_tensor = mask_now.sum(dim=-1)
+                except Exception:
+                    feat_lens_tensor = None
+            if feat_lens_tensor is not None:
+                for holder in (
+                    getattr(getattr(model, "model", None), "audio_tower", None),
+                    getattr(model, "model", None),
+                    model,
+                ):
+                    fn = getattr(holder, "_get_feat_extract_output_lengths", None) if holder is not None else None
+                    if callable(fn):
+                        try:
+                            res = fn(feat_lens_tensor)
+                            r0 = res[0] if hasattr(res, "__getitem__") else res
+                            expected_n = int(r0.item() if hasattr(r0, "item") else r0)
+                            break
+                        except Exception:
+                            pass
+            if expected_n is None:
+                raw_len = unpadded_len if unpadded_len is not None else (int(feat.shape[-1]) if feat is not None and hasattr(feat, "shape") else 0)
+                expected_n = _qwen3_feat_output_length(raw_len, n_window)
+
+            try:
+                pos = (ids[0] == int(audio_token_id)).nonzero(as_tuple=False).reshape(-1)
+                cur_n = int(pos.numel()) if hasattr(pos, "numel") else len(pos)
+            except Exception:
+                cur_n = 0
+                pos = []
+            if cur_n > 0 and expected_n > 0 and cur_n != expected_n:
+                first = int(pos[0].item() if hasattr(pos[0], "item") else pos[0])
+                last = int(pos[-1].item() if hasattr(pos[-1], "item") else pos[-1])
+                orig_shape = ids.shape
+                id_fill = torch.full(
+                    (1, expected_n), int(audio_token_id),
+                    dtype=getattr(ids, "dtype", None), device=getattr(ids, "device", None),
+                )
+                out["input_ids"] = torch.cat([ids[:, :first], id_fill, ids[:, last + 1 :]], dim=1)
+                am = out.get("attention_mask")
+                if am is not None and hasattr(am, "shape") and am.shape == orig_shape:
+                    am_fill = torch.ones(
+                        (1, expected_n),
+                        dtype=getattr(am, "dtype", None), device=getattr(am, "device", None),
+                    )
+                    out["attention_mask"] = torch.cat([am[:, :first], am_fill, am[:, last + 1 :]], dim=1)
+    return out
 
 
 class QwenAsrBackend(BaseASRBackend):
@@ -690,7 +831,10 @@ class QwenAsrBackend(BaseASRBackend):
                 if len(audio_arr) < 800 or float(np.abs(audio_arr).max()) < 1e-7:
                     out.append("")
                     continue
-                inputs = _prepare_qwen3_inputs(self.processor, audio_arr, p, self.language)
+                inputs = _align_qwen3_inputs(
+                    _prepare_qwen3_inputs(self.processor, audio_arr, p, self.language),
+                    self.model,
+                )
                 moved = {}
                 for k, v in inputs.items():
                     if hasattr(v, "to"):
@@ -707,9 +851,15 @@ class QwenAsrBackend(BaseASRBackend):
                     gen_ids = outputs[:, prompt_len:]
                 else:
                     gen_ids = outputs
+                decoded = None
                 try:
-                    decoded = self.processor.batch_decode(gen_ids, return_format="transcription_only")
-                except TypeError:
+                    cand = self.processor.batch_decode(gen_ids, return_format="transcription_only")
+                    cand_txt = cand[0] if isinstance(cand, (list, tuple)) and cand else ("" if isinstance(cand, (list, tuple)) else cand)
+                    if str(cand_txt).strip():
+                        decoded = cand
+                except (TypeError, ValueError):
+                    decoded = None
+                if decoded is None:
                     decoded = self.processor.batch_decode(gen_ids, skip_special_tokens=True)
                 txt = decoded[0] if isinstance(decoded, (list, tuple)) and decoded else ("" if isinstance(decoded, (list, tuple)) else decoded)
                 txt_str = str(txt).strip()
@@ -1003,6 +1153,9 @@ def run(
 
     # Pass 1: Model A (Cohere Transcribe Arabic by default) -> unload to free VRAM
     missing_a = [sid for sid in df_in["seg_id"] if sid not in cache["asr_a"]]
+    cached_a = len(df_in) - len(missing_a)
+    if cached_a > 0:
+        print(f"ASR-A: reusing {cached_a}/{len(df_in)} cached segments", flush=True)
     if missing_a:
         backend_a = create_backend(model_a, device=dev, p=local_p)
         try:
@@ -1015,6 +1168,9 @@ def run(
 
     # Pass 2: Model B (Audar ASR V1 Turbo by default) -> unload to free VRAM
     missing_b = [sid for sid in df_in["seg_id"] if sid not in cache["asr_b"]]
+    cached_b = len(df_in) - len(missing_b)
+    if cached_b > 0:
+        print(f"ASR-B: reusing {cached_b}/{len(df_in)} cached segments", flush=True)
     if missing_b:
         backend_b = create_backend(model_b, device=dev, p=local_p)
         bs = max(1, int(local_p.get("batch_size_b", 8)))
