@@ -282,7 +282,7 @@ class MainWindow(QMainWindow):
             self.refresh_video_list(select_dir=vdir)
         elif step in (2, 3):
             self.load_project(p)
-        elif step in (4, 5, 6) and self.project:
+        elif step in (4, 5, 6, 7) and self.project:
             self.project.sync_from_pipeline_csvs(keep_human_edits=True)
             self.project.save()
             self.regions_tab.refresh_from_project()
@@ -293,7 +293,7 @@ class MainWindow(QMainWindow):
 
     def _on_pipeline_completed(self, vdir: str, steps: list) -> None:
         self.refresh_video_list(select_dir=vdir)
-        if self.project and any(s in steps for s in (3, 4, 5, 6)):
+        if self.project and any(s in steps for s in (3, 4, 5, 6, 7)):
             self.project.sync_from_pipeline_csvs(keep_human_edits=True)
             self.project.save()
             self.regions_tab.refresh_from_project()

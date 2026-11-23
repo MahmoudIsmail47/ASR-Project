@@ -776,17 +776,18 @@ def import_local_video(
     return meta
 
 
-def next_pipeline_steps(video_dir: Optional[Path]) -> List[int]:
-    """Return remaining pipeline steps [s..6] starting from the earliest incomplete step."""
+def next_pipeline_steps(video_dir: Optional[Path], include_dialect: bool = True) -> List[int]:
+    """Return remaining pipeline steps [s..end] starting from the earliest incomplete step."""
+    target_steps = (1, 2, 3, 4, 5, 6, 7) if include_dialect else (1, 2, 3, 4, 5, 6)
     if video_dir is None:
-        return [1, 2, 3, 4, 5, 6]
+        return list(target_steps)
     vdir = Path(video_dir)
     if not vdir.is_dir():
-        return [1, 2, 3, 4, 5, 6]
+        return list(target_steps)
     comp = CorpusProject(vdir).step_completion()
-    for s in (1, 2, 3, 4, 5, 6):
+    for s in target_steps:
         if not comp.get(s, False):
-            return list(range(s, 7))
+            return [x for x in target_steps if x >= s]
     return []
 
 
@@ -1591,6 +1592,10 @@ class CorpusProject:
             1 for it in seg_items
             if str(it.get("asr_a", "")).strip() or str(it.get("final_transcript", "")).strip()
         )
+        dialect_count = sum(
+            1 for it in seg_items
+            if str(it.get("dialect", "")).strip()
+        )
         return {
             "video_file": vid.name if vid else "",
             "title": str(self.meta.get("title") or ""),
@@ -1599,10 +1604,11 @@ class CorpusProject:
             "segments_count": len(seg_items),
             "snr_count": snr_count,
             "asr_count": asr_count,
+            "dialect_count": dialect_count,
         }
 
     def step_completion(self) -> Dict[int, bool]:
-        """Return completion status per pipeline step (1..6) for this video folder."""
+        """Return completion status per pipeline step (1..7, with 7=Step 6b Dialect) for this video folder."""
         st = self.summarize_state()
         return {
             1: bool(st["video_file"]),
@@ -1611,4 +1617,5 @@ class CorpusProject:
             4: st["segments_count"] > 0,
             5: st["snr_count"] > 0 or self.snr_csv.is_file(),
             6: st["asr_count"] > 0 or self.asr_csv.is_file(),
+            7: st["dialect_count"] > 0 or self.dialect_csv.is_file(),
         }

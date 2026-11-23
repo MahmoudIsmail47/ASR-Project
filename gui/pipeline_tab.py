@@ -51,6 +51,7 @@ class PipelineTab(QWidget):
         self._get_device = get_device_cb or (lambda: "cuda")
         self._env_info: dict = {}
         self._worker: Optional[SubprocessWorker] = None
+        self._current_project = None
         self._build_ui()
         self.refresh_videos()
 
@@ -160,13 +161,14 @@ class PipelineTab(QWidget):
 
         self.chk_squim = QCheckBox("Use torchaudio SQUIM (Step 5)")
         self.chk_squim.setChecked(True)
-        self.chk_dialect = QCheckBox("Run ADI-20 Dialect Tagger (Step 6)")
+        self.chk_dialect = QCheckBox("Include Dialect Tagging (Step 6b)")
         self.chk_dialect.setChecked(True)
         self.chk_4bit = QCheckBox("Force 4-bit Runtime Quantization")
         self.chk_4bit.setChecked(False)
         for chk in (self.chk_squim, self.chk_dialect, self.chk_4bit):
             set_prop(chk, "toggle", "true")
             chk.setCursor(Qt.PointingHandCursor)
+        self.chk_dialect.toggled.connect(lambda _: self.update_step_indicators(self._current_project))
         opt_lay.addWidget(self.chk_squim, 2, 0, 1, 2)
         opt_lay.addWidget(self.chk_dialect, 2, 2, 1, 2)
         opt_lay.addWidget(self.chk_4bit, 2, 4, 1, 2)
@@ -229,7 +231,8 @@ class PipelineTab(QWidget):
         self.btn_run_3 = QPushButton("Step 3: Regions")
         self.btn_run_4 = QPushButton("Step 4: Segment")
         self.btn_run_5 = QPushButton("Step 5: SNR")
-        self.btn_run_6 = QPushButton("Step 6: Dual ASR")
+        self.btn_run_6 = QPushButton("Step 6a: Dual ASR")
+        self.btn_run_dialect = QPushButton("Step 6b: Dialect")
 
         self.btn_run_all.clicked.connect(self._run_all_from_input)
         self.btn_run_2.clicked.connect(lambda: self._run_steps([2]))
@@ -237,11 +240,12 @@ class PipelineTab(QWidget):
         self.btn_run_4.clicked.connect(lambda: self._run_steps([4]))
         self.btn_run_5.clicked.connect(lambda: self._run_steps([5]))
         self.btn_run_6.clicked.connect(lambda: self._run_steps([6]))
+        self.btn_run_dialect.clicked.connect(lambda: self._run_steps([7]))
         self.btn_cancel.clicked.connect(self._cancel)
 
         for b in (
             self.btn_run_2, self.btn_run_3,
-            self.btn_run_4, self.btn_run_5, self.btn_run_6,
+            self.btn_run_4, self.btn_run_5, self.btn_run_6, self.btn_run_dialect,
         ):
             row_steps.addWidget(b)
         self._step_buttons = {
@@ -250,7 +254,8 @@ class PipelineTab(QWidget):
             3: (self.btn_run_3, "Step 3: Regions"),
             4: (self.btn_run_4, "Step 4: Segment"),
             5: (self.btn_run_5, "Step 5: SNR"),
-            6: (self.btn_run_6, "Step 6: Dual ASR"),
+            6: (self.btn_run_6, "Step 6a: Dual ASR"),
+            7: (self.btn_run_dialect, "Step 6b: Dialect"),
         }
         run_lay.addLayout(row_steps)
         root.addWidget(run_box)
@@ -320,6 +325,7 @@ class PipelineTab(QWidget):
 
     def sync_selected_project(self, project) -> None:
         """Keep Pipeline tab dropdown & status readout synced with the loaded project."""
+        self._current_project = project
         if project is None:
             self.lbl_folder_state.setText("No video folder selected.")
             self.btn_rename.setEnabled(False)
@@ -342,6 +348,7 @@ class PipelineTab(QWidget):
             f"Segments: {st['segments_count']}",
             f"SNR: {st['snr_count']}",
             f"ASR: {st['asr_count']}",
+            f"Dialect: {st['dialect_count']}",
         ]
         title_prefix = f"{st['title']}  |  " if st.get("title") else ""
         self.lbl_folder_state.setText(f"{title_prefix}{' | '.join(parts)}")
@@ -363,23 +370,26 @@ class PipelineTab(QWidget):
 
     def update_step_indicators(self, project) -> None:
         """Turn step buttons green for every step already completed on disk and update Run Full Pipeline label."""
+        tag_map = {1: "1", 2: "2", 3: "3", 4: "4", 5: "5", 6: "6a", 7: "6b"}
+        target = (1, 2, 3, 4, 5, 6, 7) if self.chk_dialect.isChecked() else (1, 2, 3, 4, 5, 6)
+        end_tag = tag_map[target[-1]]
         if project is None:
             for s in self._step_buttons:
                 self._set_step_button_state(s, "")
-            self.btn_run_all.setText("Run Full Pipeline (Steps 1 -> 6)")
+            self.btn_run_all.setText(f"Run Full Pipeline (Steps 1 -> {end_tag})")
             return
         comp = project.step_completion()
         for s in self._step_buttons:
             self._set_step_button_state(s, "done" if comp.get(s) else "")
-        first_inc = next((s for s in (1, 2, 3, 4, 5, 6) if not comp.get(s)), None)
+        first_inc = next((s for s in target if not comp.get(s)), None)
         if first_inc is None:
-            self.btn_run_all.setText("✓ Pipeline Complete (Re-run Steps 2 -> 6)")
+            self.btn_run_all.setText(f"✓ Pipeline Complete (Re-run Steps 2 -> {end_tag})")
         elif first_inc == 1:
-            self.btn_run_all.setText("Run Full Pipeline (Steps 1 -> 6)")
-        elif first_inc == 6:
-            self.btn_run_all.setText("Continue Pipeline (Step 6)")
+            self.btn_run_all.setText(f"Run Full Pipeline (Steps 1 -> {end_tag})")
+        elif first_inc == target[-1]:
+            self.btn_run_all.setText(f"Continue Pipeline (Step {tag_map[first_inc]})")
         else:
-            self.btn_run_all.setText(f"Continue Pipeline (Steps {first_inc} -> 6)")
+            self.btn_run_all.setText(f"Continue Pipeline (Steps {tag_map[first_inc]} -> {end_tag})")
 
     def _on_video_combo_changed(self, idx: int) -> None:
         vdir = self.cmb_video.itemData(idx)
@@ -401,7 +411,7 @@ class PipelineTab(QWidget):
         for b in (
             self.btn_download, self.btn_import_local, self.btn_rename,
             self.btn_run_all, self.btn_run_2,
-            self.btn_run_3, self.btn_run_4, self.btn_run_5, self.btn_run_6,
+            self.btn_run_3, self.btn_run_4, self.btn_run_5, self.btn_run_6, self.btn_run_dialect,
         ):
             b.setEnabled(not busy)
         self.btn_cancel.setEnabled(busy)
@@ -460,6 +470,11 @@ class PipelineTab(QWidget):
 
     def _run_all_from_input(self) -> None:
         data_root = env_manager.get_app_root() / "data"
+        inc_d = self.chk_dialect.isChecked()
+        full_steps = [1, 2, 3, 4, 5, 6, 7] if inc_d else [1, 2, 3, 4, 5, 6]
+        rerun_steps = full_steps[1:]
+        end_lbl = "6b" if inc_d else "6a"
+
         url = self.txt_url.text().strip()
         if url:
             existing = find_existing_download(url, data_root)
@@ -469,21 +484,21 @@ class PipelineTab(QWidget):
                 self.txt_url.clear()
                 self.refresh_videos(select_dir=str(edir))
                 self.project_selected.emit(str(edir))
-                rem = next_pipeline_steps(edir)
+                rem = next_pipeline_steps(edir, include_dialect=inc_d)
                 if not rem:
                     ans = QMessageBox.question(
                         self,
                         "Pipeline Complete",
-                        f"All steps 1-6 are already complete for {edir.name}.\nRe-run Steps 2 -> 6 from scratch?",
+                        f"All steps 1-{end_lbl} are already complete for {edir.name}.\nRe-run Steps 2 -> {end_lbl} from scratch?",
                         QMessageBox.Yes | QMessageBox.No,
                     )
                     if ans != QMessageBox.Yes:
                         return
-                    self._run_steps([2, 3, 4, 5, 6])
+                    self._run_steps(rerun_steps)
                 else:
                     self._run_steps(rem)
                 return
-            self._run_steps([1, 2, 3, 4, 5, 6])
+            self._run_steps(full_steps)
             return
 
         vdir = self.cmb_video.currentData()
@@ -494,17 +509,17 @@ class PipelineTab(QWidget):
                 "Paste a video URL, import a local video, or select an existing video folder first.",
             )
             return
-        rem = next_pipeline_steps(Path(vdir))
+        rem = next_pipeline_steps(Path(vdir), include_dialect=inc_d)
         if not rem:
             ans = QMessageBox.question(
                 self,
                 "Pipeline Complete",
-                f"All steps 1-6 are already complete for {Path(vdir).name}.\nRe-run Steps 2 -> 6 from scratch?",
+                f"All steps 1-{end_lbl} are already complete for {Path(vdir).name}.\nRe-run Steps 2 -> {end_lbl} from scratch?",
                 QMessageBox.Yes | QMessageBox.No,
             )
             if ans != QMessageBox.Yes:
                 return
-            self._run_steps([2, 3, 4, 5, 6])
+            self._run_steps(rerun_steps)
             return
         self._run_steps(rem)
 
@@ -614,12 +629,18 @@ class PipelineTab(QWidget):
             "if 6 in cfg['steps']:\n"
             "    import asr\n"
             "    print('__STEP_START__:6', flush=True)\n"
-            "    print('=== STEP 6: Dual ASR & Dialect Tagging ===', flush=True)\n"
+            "    print('=== STEP 6a: Dual ASR ===', flush=True)\n"
             "    asr.run(wav, model_a=cfg['model_a'], model_b=cfg['model_b'], "
-            "run_dialect=cfg['run_dialect'], cer_agree=cfg['cer_agree'], "
+            "run_dialect=False, cer_agree=cfg['cer_agree'], "
             "word_diff_review=cfg['wdiff'], batch_size=cfg['batch_size'], "
             "load_in_4bit=cfg['load_in_4bit'], device=cfg['device'], export_txt=False)\n"
             "    print(f'__STEP_DONE__:6:{vdir}', flush=True)\n"
+            "if 7 in cfg['steps']:\n"
+            "    import dialect\n"
+            "    print('__STEP_START__:7', flush=True)\n"
+            "    print('=== STEP 6b: Arabic Dialect Tagging & Clustering ===', flush=True)\n"
+            "    dialect.run(wav, device=cfg['device'], cluster=True)\n"
+            "    print(f'__STEP_DONE__:7:{vdir}', flush=True)\n"
             "print('PIPELINE FINISHED:', vdir, flush=True)\n"
         )
 
