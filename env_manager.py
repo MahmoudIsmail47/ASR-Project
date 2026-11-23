@@ -689,12 +689,120 @@ def build_pipeline_env(
     return env
 
 
-def check_model_caches(venv_dir: Optional[Path] = None) -> Dict[str, bool]:
+def _extract_checkpoint_name(path_or_url: str) -> str:
+    """Return the filename component from a relative path, Windows path, or URL."""
+    cleaned = str(path_or_url or "").split("?", 1)[0].split("#", 1)[0].strip()
+    if not cleaned:
+        return ""
+    cleaned = cleaned.replace("\\", "/").rstrip("/")
+    return cleaned.rsplit("/", 1)[-1]
+
+
+def _get_hf_hub_dir() -> Path:
+    """Resolve the Hugging Face hub cache directory honoring standard env vars."""
+    for var in ("HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE"):
+        val = os.environ.get(var, "").strip()
+        if val:
+            return Path(val).expanduser()
+    hf_home = os.environ.get("HF_HOME", "").strip()
+    if hf_home:
+        return Path(hf_home).expanduser() / "hub"
+    xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+    if xdg:
+        return Path(xdg).expanduser() / "huggingface" / "hub"
+    return Path.home() / ".cache" / "huggingface" / "hub"
+
+
+def _get_torch_hub_dir(override: Optional[Path] = None) -> Path:
+    """Resolve the PyTorch hub directory honoring override, TORCH_HOME, and XDG_CACHE_HOME."""
+    if override is not None and str(override).strip():
+        return Path(override).expanduser()
+    torch_home = os.environ.get("TORCH_HOME", "").strip()
+    if torch_home:
+        return Path(torch_home).expanduser() / "hub"
+    xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+    if xdg:
+        return Path(xdg).expanduser() / "torch" / "hub"
+    return Path.home() / ".cache" / "torch" / "hub"
+
+
+def _find_squim_checkpoint(torch_hub: Path, squim_filename: str = "") -> Optional[Path]:
+    """Recursively locate a cached torchaudio SQUIM_OBJECTIVE checkpoint file."""
+    home = Path.home()
+    raw_roots: List[Path] = []
+    if torch_hub.parent != torch_hub:
+        raw_roots.append(torch_hub.parent)
+    raw_roots.extend(
+        [
+            torch_hub,
+            home / ".cache" / "torch",
+            home / ".cache" / "torchaudio",
+        ]
+    )
+    local_app = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_app:
+        la_path = Path(local_app).expanduser()
+        raw_roots.extend([la_path / "torch", la_path / "torchaudio"])
+
+    resolved_dirs: List[Path] = []
+    seen_resolved = set()
+    for root in raw_roots:
+        try:
+            if not root.is_dir():
+                continue
+            res = root.resolve()
+        except OSError:
+            continue
+        if res not in seen_resolved:
+            seen_resolved.add(res)
+            resolved_dirs.append(res)
+
+    resolved_dirs.sort(key=lambda r: len(r.parts))
+    scan_roots: List[Path] = []
+    for cand in resolved_dirs:
+        if any(cand.is_relative_to(parent) for parent in scan_roots):
+            continue
+        scan_roots.append(cand)
+
+    target_name = _extract_checkpoint_name(squim_filename).lower()
+    for root in scan_roots:
+        try:
+            for p in root.rglob("*"):
+                try:
+                    if not p.is_file():
+                        continue
+                    fname = p.name.lower()
+                    if fname.endswith((".partial", ".tmp", ".lock")):
+                        continue
+                    if p.stat().st_size < 1_000_000:
+                        continue
+                    if target_name and fname == target_name:
+                        return p
+                    if "squim" in fname:
+                        return p
+                    if (
+                        p.suffix.lower() in (".pth", ".pt", ".ckpt")
+                        and "objective" in fname
+                        and "dns" in fname
+                    ):
+                        return p
+                except OSError:
+                    continue
+        except OSError:
+            continue
+    return None
+
+
+def check_model_caches(
+    venv_dir: Optional[Path] = None,
+    torch_hub_dir: Optional[Path] = None,
+    squim_filename: str = "",
+) -> Dict[str, bool]:
     """Check whether required ML checkpoints exist in local user caches."""
     home = Path.home()
     panns_dir = home / "panns_data"
-    hf_hub = home / ".cache" / "huggingface" / "hub"
-    torch_hub = home / ".cache" / "torch" / "hub"
+    hf_hub = _get_hf_hub_dir()
+    torch_hub = _get_torch_hub_dir(torch_hub_dir)
     vd = Path(venv_dir) if venv_dir else get_venv_dir()
 
     def _has_hf_weights(repo_id: str, min_bytes: int = 10_000_000) -> bool:
@@ -727,10 +835,7 @@ def check_model_caches(venv_dir: Optional[Path] = None) -> Dict[str, bool]:
                 silero_ok = True
                 break
 
-    torch_ckpts = torch_hub / "checkpoints"
-    squim_ok = torch_ckpts.is_dir() and any(
-        p.is_file() and p.stat().st_size >= 1_000_000 for p in torch_ckpts.glob("*squim*")
-    )
+    squim_ok = _find_squim_checkpoint(torch_hub, squim_filename=squim_filename) is not None
 
     nadi_base = home / ".cache" / "nadi26_ecapa_base"
     nadi_ok = (
@@ -758,7 +863,6 @@ def check_environment(
     py = venv_python(vd)
     gpu = detect_gpu()
     ffmpeg_info = find_ffmpeg(venv_dir=vd, app_root=root)
-    models = check_model_caches(venv_dir=vd)
 
     groups_status: Dict[str, dict] = {}
     for gk, gmeta in DEPENDENCY_GROUPS.items():
@@ -772,10 +876,13 @@ def check_environment(
     torch_version = ""
     torch_cuda_version = ""
     torch_error = ""
+    torch_hub_dir = ""
+    squim_path = ""
     if py.is_file():
         probe_payload = {gk: gmeta["imports"] for gk, gmeta in DEPENDENCY_GROUPS.items()}
         probe_code = (
             "import importlib.util, json\n"
+            "from pathlib import Path\n"
             f"spec = {json.dumps(probe_payload)}\n"
             "res = {}\n"
             "for gk, mods in spec.items():\n"
@@ -786,21 +893,40 @@ def check_environment(
             "gpu_name = ''\n"
             "gpu_vram = 0\n"
             "torch_err = ''\n"
+            "torch_hub_dir = ''\n"
+            "squim_path = ''\n"
             "if importlib.util.find_spec('torch') is not None:\n"
             "    try:\n"
             "        import torch\n"
             "        torch_ver = str(getattr(torch, '__version__', '') or '')\n"
             "        cuda_ver = str(getattr(getattr(torch, 'version', None), 'cuda', '') or '')\n"
             "        cuda_ok = bool(torch.cuda.is_available())\n"
+            "        try:\n"
+            "            torch_hub_dir = str(torch.hub.get_dir())\n"
+            "        except Exception:\n"
+            "            pass\n"
             "        if cuda_ok:\n"
             "            gpu_name = str(torch.cuda.get_device_name(0))\n"
             "            gpu_vram = int(torch.cuda.get_device_properties(0).total_memory // (1024 * 1024))\n"
             "    except Exception as exc:\n"
             "        torch_err = f'{type(exc).__name__}: {exc}'\n"
+            "if importlib.util.find_spec('torchaudio') is not None:\n"
+            "    try:\n"
+            "        from torchaudio.pipelines import SQUIM_OBJECTIVE\n"
+            "        sp = getattr(SQUIM_OBJECTIVE, '_path', '')\n"
+            "        if isinstance(sp, (str, Path)) and str(sp):\n"
+            "            squim_path = str(sp)\n"
+            "        else:\n"
+            "            for val in getattr(SQUIM_OBJECTIVE, '__dict__', {}).values():\n"
+            "                if isinstance(val, str) and any(ext in val.lower() for ext in ('.pth', '.pt', '.ckpt', '.bin', '.safetensors')):\n"
+            "                    squim_path = val\n"
+            "                    break\n"
+            "    except Exception:\n"
+            "        pass\n"
             "payload = {\n"
             "    'missing': res, 'cuda_ok': cuda_ok, 'torch_ver': torch_ver,\n"
             "    'cuda_ver': cuda_ver, 'gpu_name': gpu_name, 'gpu_vram': gpu_vram,\n"
-            "    'torch_err': torch_err,\n"
+            "    'torch_err': torch_err, 'torch_hub_dir': torch_hub_dir, 'squim_path': squim_path,\n"
             "}\n"
             "print('__ENV_JSON__:' + json.dumps(payload))\n"
         )
@@ -823,6 +949,8 @@ def check_environment(
                     torch_version = str(parsed.get("torch_ver", "") or "")
                     torch_cuda_version = str(parsed.get("cuda_ver", "") or "")
                     torch_error = str(parsed.get("torch_err", "") or "")
+                    torch_hub_dir = str(parsed.get("torch_hub_dir", "") or "")
+                    squim_path = str(parsed.get("squim_path", "") or "")
                     if not gpu.get("has_nvidia") and torch_cuda_ready and parsed.get("gpu_name"):
                         drv_ver = parse_cuda_tag(torch_cuda_version)
                         tk_ver = parse_cuda_tag(str(gpu.get("toolkit_cuda", "")))
@@ -841,6 +969,12 @@ def check_environment(
                             groups_status[gk]["ready"] = len(miss) == 0
         except Exception as exc:
             torch_error = f"{type(exc).__name__}: {exc}"
+
+    models = check_model_caches(
+        venv_dir=vd,
+        torch_hub_dir=Path(torch_hub_dir) if torch_hub_dir else None,
+        squim_filename=_extract_checkpoint_name(squim_path),
+    )
 
     return {
         "app_root": str(root),
@@ -864,7 +998,27 @@ def build_model_prefetch_script() -> str:
     """Return Python snippet executed in .venv to download only missing pipeline checkpoints."""
     return (
         "import sys, env_manager\n"
-        "cached = env_manager.check_model_caches()\n"
+        "from pathlib import Path\n"
+        "torch_hub_dir = None\n"
+        "squim_fname = ''\n"
+        "try:\n"
+        "    import torch\n"
+        "    torch_hub_dir = Path(torch.hub.get_dir())\n"
+        "except Exception:\n"
+        "    pass\n"
+        "try:\n"
+        "    from torchaudio.pipelines import SQUIM_OBJECTIVE\n"
+        "    sp = getattr(SQUIM_OBJECTIVE, '_path', '')\n"
+        "    if not isinstance(sp, (str, Path)) or not str(sp):\n"
+        "        for val in getattr(SQUIM_OBJECTIVE, '__dict__', {}).values():\n"
+        "            if isinstance(val, str) and any(ext in val.lower() for ext in ('.pth', '.pt', '.ckpt', '.bin', '.safetensors')):\n"
+        "                sp = val\n"
+        "                break\n"
+        "    if sp:\n"
+        "        squim_fname = env_manager._extract_checkpoint_name(str(sp))\n"
+        "except Exception:\n"
+        "    pass\n"
+        "cached = env_manager.check_model_caches(torch_hub_dir=torch_hub_dir, squim_filename=squim_fname)\n"
         "failed = []\n"
         "print('1/6 Checking PANNs AudioSet CSV & SoundEventDetection checkpoint (~312 MB)...', flush=True)\n"
         "if cached.get('panns'):\n"
@@ -902,6 +1056,11 @@ def build_model_prefetch_script() -> str:
         "    try:\n"
         "        from torchaudio.pipelines import SQUIM_OBJECTIVE\n"
         "        SQUIM_OBJECTIVE.get_model()\n"
+        "        sq_file = env_manager._find_squim_checkpoint(env_manager._get_torch_hub_dir(torch_hub_dir), squim_filename=squim_fname)\n"
+        "        if sq_file is not None:\n"
+        "            print(f'  Cached SQUIM file: {sq_file}', flush=True)\n"
+        "        else:\n"
+        "            print(f'  Note: SQUIM loaded, cache file not matched in {env_manager._get_torch_hub_dir(torch_hub_dir)} (expected={squim_fname!r})', flush=True)\n"
         "        print('__MODEL_READY__:squim', flush=True)\n"
         "    except Exception as exc:\n"
         "        failed.append(f'squim: {exc}')\n"
