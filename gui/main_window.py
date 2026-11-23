@@ -29,7 +29,13 @@ from gui.regions_tab import RegionsTab
 from gui.review_tab import ReviewTab
 from gui.setup_tab import SetupTab
 from gui.theme import apply_theme, set_prop
-from project_state import CorpusProject, discover_videos, rename_video_project
+from project_state import (
+    CorpusProject,
+    discover_videos,
+    load_last_project,
+    rename_video_project,
+    save_last_project,
+)
 
 
 class MainWindow(QMainWindow):
@@ -157,13 +163,21 @@ class MainWindow(QMainWindow):
         self.pipeline_tab.project_ready.connect(self._on_pipeline_project_ready)
         self.pipeline_tab.project_selected.connect(self._on_project_selected_from_pipeline)
         self.pipeline_tab.rename_requested.connect(self._rename_active_project)
+        self.pipeline_tab.step_completed.connect(self._on_pipeline_step_completed)
         self.pipeline_tab.pipeline_completed.connect(self._on_pipeline_completed)
         self.regions_tab.project_modified.connect(self._on_project_modified_from_regions)
         self.review_tab.project_modified.connect(self._on_project_modified_from_review)
 
     def refresh_video_list(self, select_dir: Optional[str] = None, preserve_current: bool = False) -> None:
+        app_root = env_manager.get_app_root()
+        dirs = discover_videos(app_root / "data")
         cur = select_dir or (str(self.project.video_dir) if preserve_current and self.project else None)
-        dirs = discover_videos(env_manager.get_app_root() / "data")
+        if not cur:
+            last_dir = load_last_project(app_root)
+            if last_dir is not None:
+                cur = str(last_dir)
+            elif dirs:
+                cur = str(max(dirs, key=lambda d: d.stat().st_mtime))
         self.cmb_project.blockSignals(True)
         self.cmb_project.clear()
         for d in dirs:
@@ -195,6 +209,7 @@ class MainWindow(QMainWindow):
                 self.project.save()
 
         self.project = CorpusProject(video_dir, annotator=self.txt_annotator.text())
+        save_last_project(self.project.video_dir, env_manager.get_app_root())
         self.cmb_project.blockSignals(True)
         idx = self.cmb_project.findData(str(self.project.video_dir))
         if idx < 0:
@@ -258,6 +273,22 @@ class MainWindow(QMainWindow):
     def _on_pipeline_project_ready(self, vdir: str) -> None:
         self.refresh_video_list(select_dir=vdir)
         self.tabs.setCurrentWidget(self.review_tab)
+
+    def _on_pipeline_step_completed(self, vdir: str, step: int) -> None:
+        p = Path(vdir)
+        save_last_project(p, env_manager.get_app_root())
+        if step == 1 or self.project is None or str(self.project.video_dir) != str(p):
+            self.refresh_video_list(select_dir=vdir)
+        elif step in (2, 3):
+            self.load_project(p)
+        elif step in (4, 5, 6) and self.project:
+            self.project.sync_from_pipeline_csvs(keep_human_edits=True)
+            self.project.save()
+            self.regions_tab.refresh_from_project()
+            self.review_tab.refresh_from_project()
+            self.pipeline_tab.sync_selected_project(self.project)
+            self._sync_dirty_badge()
+            self._sync_history_buttons()
 
     def _on_pipeline_completed(self, vdir: str, steps: list) -> None:
         self.refresh_video_list(select_dir=vdir)
@@ -385,6 +416,9 @@ class MainWindow(QMainWindow):
                 return
             if ans == QMessageBox.Yes:
                 self.project.save()
+        if self.pipeline_tab._worker is not None and self.pipeline_tab._worker.isRunning():
+            self.pipeline_tab._cancel()
+            self.pipeline_tab._worker.wait(500)
         self.regions_tab.shutdown_renderer()
         event.accept()
 

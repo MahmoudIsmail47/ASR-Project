@@ -397,27 +397,68 @@ class CohereTranscribeBackend(BaseASRBackend):
         return self.processor.batch_decode(outputs, skip_special_tokens=True)[0].strip()
 
 
-def _remap_qwen3_thinker_state_dict(raw_sd: dict) -> dict:
+def _remap_qwen3_thinker_state_dict(raw_sd: dict, target_keys: Optional[set] = None) -> dict:
     """Remap thinker-prefixed Qwen3-ASR weights to native transformers Qwen3ASR keys."""
+    def _pick(candidates: List[str]) -> str:
+        if target_keys:
+            for cand in candidates:
+                if cand in target_keys:
+                    return cand
+        return candidates[0]
+
     remapped = {}
     for k, v in raw_sd.items():
         if k.startswith("thinker.audio_tower.proj1."):
-            nk = "model.multi_modal_projector.linear_1." + k[len("thinker.audio_tower.proj1."):]
+            rest = k[len("thinker.audio_tower.proj1."):]
+            nk = _pick([
+                "model.multi_modal_projector.linear_1." + rest,
+                "model.audio_tower.proj1." + rest,
+                "audio_tower.proj1." + rest,
+            ])
         elif k.startswith("thinker.audio_tower.proj2."):
-            nk = "model.multi_modal_projector.linear_2." + k[len("thinker.audio_tower.proj2."):]
+            rest = k[len("thinker.audio_tower.proj2."):]
+            nk = _pick([
+                "model.multi_modal_projector.linear_2." + rest,
+                "model.audio_tower.proj2." + rest,
+                "audio_tower.proj2." + rest,
+            ])
         elif k.startswith("thinker.audio_tower."):
-            nk = "model.audio_tower." + k[len("thinker.audio_tower."):]
+            rest = k[len("thinker.audio_tower."):]
+            nk = _pick([
+                "model.audio_tower." + rest,
+                "model.audio_encoder." + rest,
+                "audio_tower." + rest,
+            ])
         elif k.startswith("thinker.model."):
-            nk = "model.language_model." + k[len("thinker.model."):]
+            rest = k[len("thinker.model."):]
+            nk = _pick([
+                "model.language_model." + rest,
+                "language_model.model." + rest,
+                "model." + rest,
+            ])
         elif k.startswith("thinker.lm_head."):
-            nk = "lm_head." + k[len("thinker.lm_head."):]
+            rest = k[len("thinker.lm_head."):]
+            nk = _pick([
+                "lm_head." + rest,
+                "language_model.lm_head." + rest,
+            ])
         elif k.startswith("thinker."):
-            nk = k[len("thinker."):]
+            rest = k[len("thinker."):]
+            nk = _pick([rest, "model." + rest])
         else:
             nk = k
         remapped[nk] = v
-    if "lm_head.weight" not in remapped and "model.language_model.embed_tokens.weight" in remapped:
-        remapped["lm_head.weight"] = remapped["model.language_model.embed_tokens.weight"]
+
+    lm_key = _pick(["lm_head.weight", "language_model.lm_head.weight"])
+    if lm_key not in remapped:
+        for emb_k in (
+            "model.language_model.embed_tokens.weight",
+            "language_model.model.embed_tokens.weight",
+            "model.embed_tokens.weight",
+        ):
+            if emb_k in remapped:
+                remapped[lm_key] = remapped[emb_k]
+                break
     return remapped
 
 
@@ -430,8 +471,23 @@ def _build_qwen3_config_from_thinker(raw_cfg: dict, config_cls):
     try:
         probe_cfg = config_cls()
         probe_ac = getattr(probe_cfg, "audio_config", None)
+        probe_tx = getattr(probe_cfg, "text_config", None)
     except Exception:
+        probe_cfg = None
         probe_ac = None
+        probe_tx = None
+
+    ac_model_type = getattr(probe_ac, "model_type", None)
+    if ac_model_type:
+        ac["model_type"] = ac_model_type
+    else:
+        ac.pop("model_type", None)
+
+    tx_model_type = getattr(probe_tx, "model_type", None)
+    if tx_model_type:
+        tx["model_type"] = tx_model_type
+    else:
+        tx.pop("model_type", None)
 
     if probe_ac is not None:
         for k_a, k_b in (
@@ -450,11 +506,18 @@ def _build_qwen3_config_from_thinker(raw_cfg: dict, config_cls):
         if k not in ("audio_config", "text_config", "model_type", "architectures"):
             top_kw[k] = v
     for k in (
-        "audio_token_id", "audio_start_token_id", "audio_end_token_id",
+        "audio_token_id", "audio_token_index", "audio_start_token_id", "audio_end_token_id",
         "pad_token_id", "eos_token_id", "bos_token_id", "tie_word_embeddings",
     ):
         if k in raw_cfg and k not in top_kw:
             top_kw[k] = raw_cfg[k]
+
+    if probe_cfg is not None:
+        if hasattr(probe_cfg, "audio_token_id") and "audio_token_id" not in top_kw and "audio_token_index" in top_kw:
+            top_kw["audio_token_id"] = top_kw["audio_token_index"]
+        if hasattr(probe_cfg, "audio_token_index") and "audio_token_index" not in top_kw and "audio_token_id" in top_kw:
+            top_kw["audio_token_index"] = top_kw["audio_token_id"]
+
     return config_cls(**top_kw)
 
 
@@ -479,16 +542,19 @@ def _load_qwen3_thinker_model(local_dir: Path, dtype, device: str):
         for bp in bin_shards:
             raw_sd.update(torch.load(str(bp), map_location="cpu", weights_only=True))
 
-    remapped = _remap_qwen3_thinker_state_dict(raw_sd)
+    model = Qwen3ASRForConditionalGeneration(cfg)
+    target_keys = set(model.state_dict().keys()) if hasattr(model, "state_dict") else None
+    remapped = _remap_qwen3_thinker_state_dict(raw_sd, target_keys=target_keys)
     if not remapped:
         raise RuntimeError(f"Empty checkpoint weights loaded from {local_dir}")
 
-    model = Qwen3ASRForConditionalGeneration(cfg)
     load_res = model.load_state_dict(remapped, strict=False)
     missing = [k for k in getattr(load_res, "missing_keys", []) if k != "lm_head.weight"]
     if len(missing) > max(4, int(0.1 * len(remapped))):
+        unexp = list(getattr(load_res, "unexpected_keys", []) or [])
         raise RuntimeError(
-            f"Thinker-to-Qwen3ASR weight mapping incomplete ({len(missing)} missing keys, sample: {missing[:5]})"
+            f"Thinker-to-Qwen3ASR weight mapping incomplete ({len(missing)} missing keys, "
+            f"sample: {missing[:5]}; unexpected sample: {unexp[:5]})"
         )
     if hasattr(model, "tie_weights"):
         model.tie_weights()
@@ -507,10 +573,12 @@ def _prepare_qwen3_inputs(processor, audio_arr: np.ndarray, wav_path: Path, lang
             if "continue_final_message" not in str(exc) and "chat template" not in str(exc).lower():
                 raise
 
-    audio_tok = str(getattr(processor, "audio_token", "<|audio_pad|>") or "<|audio_pad|>")
+    audio_bos = str(getattr(processor, "audio_bos_token", None) or "<|audio_start|>")
+    audio_tok = str(getattr(processor, "audio_token", None) or "<|audio_pad|>")
+    audio_eos = str(getattr(processor, "audio_eos_token", None) or "<|audio_end|>")
     prompt = (
         "<|im_start|>system\n<|im_end|>\n"
-        f"<|im_start|>user\n<|audio_start|>{audio_tok}<|audio_end|><|im_end|>\n"
+        f"<|im_start|>user\n{audio_bos}{audio_tok}{audio_eos}<|im_end|>\n"
         f"<|im_start|>assistant\nlanguage {language}<asr_text>"
     )
     try:

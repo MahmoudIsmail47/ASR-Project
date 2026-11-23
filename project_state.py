@@ -182,6 +182,36 @@ def discover_videos(data_root: Path = Path("data")) -> List[Path]:
     return found
 
 
+def save_last_project(video_dir: Optional[Path], app_root: Optional[Path] = None) -> None:
+    """Persist the last active video project directory across app restarts."""
+    root = Path(app_root) if app_root else Path(__file__).resolve().parent
+    state_file = root / ".last_project.json"
+    if video_dir is None:
+        state_file.unlink(missing_ok=True)
+        return
+    resolved = Path(video_dir).resolve()
+    state_file.write_text(
+        json.dumps({"video_dir": str(resolved)}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+
+def load_last_project(app_root: Optional[Path] = None) -> Optional[Path]:
+    """Return the last active video project folder if it still exists on disk."""
+    root = Path(app_root) if app_root else Path(__file__).resolve().parent
+    state_file = root / ".last_project.json"
+    if not state_file.is_file():
+        return None
+    try:
+        data = json.loads(state_file.read_text(encoding="utf-8"))
+        vp = Path(str(data.get("video_dir") or ""))
+        if vp.is_dir():
+            return vp
+    except Exception:
+        pass
+    return None
+
+
 _WIN_RESERVED_NAMES = {
     "CON", "PRN", "AUX", "NUL",
     *(f"COM{i}" for i in range(1, 10)),
@@ -1153,4 +1183,16 @@ class CorpusProject:
             "segments_count": len(seg_items),
             "snr_count": snr_count,
             "asr_count": asr_count,
+        }
+
+    def step_completion(self) -> Dict[int, bool]:
+        """Return completion status per pipeline step (1..6) for this video folder."""
+        st = self.summarize_state()
+        return {
+            1: bool(st["video_file"]),
+            2: bool(st["has_audio"]),
+            3: st["regions_count"] > 0,
+            4: st["segments_count"] > 0,
+            5: st["snr_count"] > 0 or self.snr_csv.is_file(),
+            6: st["asr_count"] > 0 or self.asr_csv.is_file(),
         }

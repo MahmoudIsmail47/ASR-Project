@@ -36,6 +36,7 @@ class PipelineTab(QWidget):
     project_ready = Signal(str)  # emits selected/created video folder path & switches tab
     project_selected = Signal(str)  # emits selected folder in-place without switching tab
     rename_requested = Signal()
+    step_completed = Signal(str, int)  # emits (video_dir, step_num) live as each step finishes
     pipeline_completed = Signal(str, list)  # emits (video_dir, completed_steps)
 
     def __init__(self, get_env_info_cb=None, get_device_cb=None, parent=None) -> None:
@@ -68,9 +69,16 @@ class PipelineTab(QWidget):
         src_lay = QGridLayout(src_box)
 
         src_lay.addWidget(QLabel("Video URL:"), 0, 0)
+        url_row = QHBoxLayout()
         self.txt_url = QLineEdit()
         self.txt_url.setPlaceholderText("Paste video URL...")
-        src_lay.addWidget(self.txt_url, 0, 1)
+        self.txt_save_name = QLineEdit()
+        self.txt_save_name.setPlaceholderText("Optional folder/video name...")
+        self.txt_save_name.setMaximumWidth(200)
+        self.txt_save_name.setToolTip("Optional: save the downloaded video and its folder under this name immediately.")
+        url_row.addWidget(self.txt_url, 1)
+        url_row.addWidget(self.txt_save_name)
+        src_lay.addLayout(url_row, 0, 1)
         self.btn_download = QPushButton("Step 1: Download Only")
         self.btn_download.clicked.connect(lambda: self._run_steps([1]))
         src_lay.addWidget(self.btn_download, 0, 2)
@@ -221,6 +229,14 @@ class PipelineTab(QWidget):
             self.btn_run_4, self.btn_run_5, self.btn_run_6,
         ):
             row_steps.addWidget(b)
+        self._step_buttons = {
+            1: (self.btn_download, "Step 1: Download Only"),
+            2: (self.btn_run_2, "Step 2: Audio"),
+            3: (self.btn_run_3, "Step 3: Regions"),
+            4: (self.btn_run_4, "Step 4: Segment"),
+            5: (self.btn_run_5, "Step 5: SNR"),
+            6: (self.btn_run_6, "Step 6: Dual ASR"),
+        }
         run_lay.addLayout(row_steps)
         root.addWidget(run_box)
 
@@ -292,6 +308,7 @@ class PipelineTab(QWidget):
         if project is None:
             self.lbl_folder_state.setText("No video folder selected.")
             self.btn_rename.setEnabled(False)
+            self.update_step_indicators(None)
             return
         target = str(project.video_dir)
         self.cmb_video.blockSignals(True)
@@ -314,6 +331,30 @@ class PipelineTab(QWidget):
         title_prefix = f"{st['title']}  |  " if st.get("title") else ""
         self.lbl_folder_state.setText(f"{title_prefix}{' | '.join(parts)}")
         self.btn_rename.setEnabled(True)
+        self.update_step_indicators(project)
+
+    def _set_step_button_state(self, step: int, state: str) -> None:
+        entry = self._step_buttons.get(step)
+        if entry is None:
+            return
+        btn, base_text = entry
+        if state == "done":
+            btn.setText(f"✓ {base_text}")
+        elif state == "running":
+            btn.setText(f"{base_text}...")
+        else:
+            btn.setText(base_text)
+        set_prop(btn, "step_state", state)
+
+    def update_step_indicators(self, project) -> None:
+        """Turn step buttons green for every step already completed on disk."""
+        if project is None:
+            for s in self._step_buttons:
+                self._set_step_button_state(s, "")
+            return
+        comp = project.step_completion()
+        for s in self._step_buttons:
+            self._set_step_button_state(s, "done" if comp.get(s) else "")
 
     def _on_video_combo_changed(self, idx: int) -> None:
         vdir = self.cmb_video.itemData(idx)
@@ -393,6 +434,7 @@ class PipelineTab(QWidget):
         cfg = {
             "steps": steps,
             "url": url,
+            "custom_name": self.txt_save_name.text().strip(),
             "out_root": str(data_root),
             "vdir": str(vdir or ""),
             "marker": marker,
@@ -415,36 +457,50 @@ class PipelineTab(QWidget):
             "vdir = Path(cfg['vdir']) if cfg['vdir'] else None\n"
             "if 1 in cfg['steps']:\n"
             "    import download\n"
+            "    print('__STEP_START__:1', flush=True)\n"
             "    print('=== STEP 1: Download ===', flush=True)\n"
-            "    meta = download.download(cfg['url'], out_root=cfg['out_root'])\n"
+            "    meta = download.download(cfg['url'], out_root=cfg['out_root'], custom_name=cfg.get('custom_name') or None)\n"
             "    vdir = Path(meta['out_dir'])\n"
-            "Path(cfg['marker']).write_text(str(vdir), encoding='utf-8')\n"
+            "    Path(cfg['marker']).write_text(str(vdir), encoding='utf-8')\n"
+            "    print(f'__STEP_DONE__:1:{vdir}', flush=True)\n"
+            "else:\n"
+            "    Path(cfg['marker']).write_text(str(vdir), encoding='utf-8')\n"
             "wav = vdir / 'audio.wav'\n"
             "if 2 in cfg['steps']:\n"
             "    import audio, verify_audio\n"
+            "    print('__STEP_START__:2', flush=True)\n"
             "    print('=== STEP 2: Extract Audio ===', flush=True)\n"
             "    vid = audio.find_video(vdir)\n"
             "    print(audio.extract_audio(vid, wav), flush=True)\n"
             "    verify_audio.verify(vdir)\n"
+            "    print(f'__STEP_DONE__:2:{vdir}', flush=True)\n"
             "if 3 in cfg['steps']:\n"
             "    import regions\n"
+            "    print('__STEP_START__:3', flush=True)\n"
             "    print('=== STEP 3: Region Labelling ===', flush=True)\n"
             "    regions.run(wav, device=cfg['device'])\n"
+            "    print(f'__STEP_DONE__:3:{vdir}', flush=True)\n"
             "if 4 in cfg['steps']:\n"
             "    import segment\n"
+            "    print('__STEP_START__:4', flush=True)\n"
             "    print('=== STEP 4: Pause Segmentation ===', flush=True)\n"
             "    segment.run(wav)\n"
+            "    print(f'__STEP_DONE__:4:{vdir}', flush=True)\n"
             "if 5 in cfg['steps']:\n"
             "    import snr\n"
+            "    print('__STEP_START__:5', flush=True)\n"
             "    print('=== STEP 5: SNR Estimation ===', flush=True)\n"
             "    snr.run(wav, threshold_db=cfg['snr_thr'], use_squim=cfg['use_squim'], device=cfg['device'])\n"
+            "    print(f'__STEP_DONE__:5:{vdir}', flush=True)\n"
             "if 6 in cfg['steps']:\n"
             "    import asr\n"
+            "    print('__STEP_START__:6', flush=True)\n"
             "    print('=== STEP 6: Dual ASR & Dialect Tagging ===', flush=True)\n"
             "    asr.run(wav, model_a=cfg['model_a'], model_b=cfg['model_b'], "
             "run_dialect=cfg['run_dialect'], cer_agree=cfg['cer_agree'], "
             "word_diff_review=cfg['wdiff'], batch_size=cfg['batch_size'], "
             "load_in_4bit=cfg['load_in_4bit'], device=cfg['device'], export_txt=False)\n"
+            "    print(f'__STEP_DONE__:6:{vdir}', flush=True)\n"
             "print('PIPELINE FINISHED:', vdir, flush=True)\n"
         )
 
@@ -457,9 +513,37 @@ class PipelineTab(QWidget):
             env=env,
             parent=self,
         )
-        self._worker.log_line.connect(self.log_view.appendPlainText)
+        self._worker.log_line.connect(self._on_log_line)
         self._worker.finished_ok.connect(lambda ok, msg: self._on_finished(ok, msg, marker, list(steps)))
         self._worker.start()
+
+    def _on_log_line(self, line: str) -> None:
+        if line.startswith("__STEP_START__:"):
+            try:
+                step_num = int(line.split(":", 1)[1].strip())
+            except ValueError:
+                step_num = 0
+            if step_num:
+                self._set_step_button_state(step_num, "running")
+            return
+        if line.startswith("__STEP_DONE__:"):
+            parts = line.split(":", 2)
+            if len(parts) == 3:
+                try:
+                    step_num = int(parts[1])
+                except ValueError:
+                    step_num = 0
+                vdir = parts[2].strip()
+                if step_num:
+                    self._set_step_button_state(step_num, "done")
+                if vdir:
+                    if step_num == 1:
+                        self.txt_url.clear()
+                        self.txt_save_name.clear()
+                        self.refresh_videos(select_dir=vdir)
+                    self.step_completed.emit(vdir, step_num)
+            return
+        self.log_view.appendPlainText(line)
 
     def _on_finished(self, ok: bool, msg: str, marker: str, steps: List[int]) -> None:
         self._set_busy(False)
@@ -473,6 +557,12 @@ class PipelineTab(QWidget):
         if ok and vdir:
             if 1 in steps:
                 self.txt_url.clear()
+                self.txt_save_name.clear()
             self.pipeline_completed.emit(vdir, steps)
         elif not ok:
+            for s_num, (btn, _) in self._step_buttons.items():
+                if btn.property("step_state") == "running":
+                    self._set_step_button_state(s_num, "")
+            if vdir and Path(vdir).is_dir():
+                self.project_selected.emit(vdir)
             QMessageBox.warning(self, "Pipeline Error", msg)

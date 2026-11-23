@@ -244,6 +244,25 @@ QPushButton[variant="danger"]:disabled {
     border-color: #1E293B;
 }
 
+QPushButton[step_state="done"], QPushButton[step_state="done"]:disabled {
+    background-color: #052E16;
+    border: 1px solid #22C55E;
+    color: #4ADE80;
+    font-weight: 600;
+}
+
+QPushButton[step_state="done"]:hover {
+    background-color: #064E3B;
+    border-color: #4ADE80;
+}
+
+QPushButton[step_state="running"], QPushButton[step_state="running"]:disabled {
+    background-color: #0C1A3B;
+    border: 1px solid #3B82F6;
+    color: #93C5FD;
+    font-weight: 600;
+}
+
 QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QTextEdit, QTextBrowser, QPlainTextEdit {
     background-color: #0F172A;
     border: 1px solid #334155;
