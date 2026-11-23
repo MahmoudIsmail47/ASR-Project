@@ -95,11 +95,22 @@ QLabel[muted="true"] {
 
 QLabel[chip="cached"] {
     background-color: #052E16;
-    border: 1px solid #166534;
+    border: 1px solid #22C55E;
     color: #4ADE80;
     border-radius: 5px;
     padding: 3px 9px;
     font-size: 12px;
+    font-weight: 600;
+}
+
+QLabel[chip="downloading"] {
+    background-color: #0C1A3B;
+    border: 1px solid #3B82F6;
+    color: #93C5FD;
+    border-radius: 5px;
+    padding: 3px 9px;
+    font-size: 12px;
+    font-weight: 600;
 }
 
 QLabel[chip="missing"] {
@@ -297,6 +308,29 @@ QCheckBox, QRadioButton {
     background: transparent;
     color: #E2E8F0;
     spacing: 6px;
+}
+
+QRadioButton[pill="true"], QCheckBox[toggle="true"] {
+    background-color: #162033;
+    border: 1px solid #475569;
+    border-radius: 6px;
+    padding: 5px 12px;
+    min-height: 20px;
+    color: #CBD5E1;
+    font-weight: 500;
+}
+
+QRadioButton[pill="true"]:hover, QCheckBox[toggle="true"]:hover {
+    background-color: #1E293B;
+    border-color: #60A5FA;
+    color: #F8FAFC;
+}
+
+QRadioButton[pill="true"]:checked, QCheckBox[toggle="true"]:checked {
+    background-color: #1E3A8A;
+    border: 1px solid #3B82F6;
+    color: #FFFFFF;
+    font-weight: 600;
 }
 
 QCheckBox::indicator, QRadioButton::indicator {

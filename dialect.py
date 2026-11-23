@@ -3,6 +3,7 @@
 import argparse
 import gc
 import json
+import os
 from pathlib import Path
 from typing import Dict, List, Optional
 import numpy as np
@@ -50,6 +51,10 @@ class Adi20DialectTagger:
         from huggingface_hub import hf_hub_download
         from safetensors.torch import load_file
         from speechbrain.inference.classifiers import EncoderClassifier
+        try:
+            from speechbrain.utils.fetching import LocalStrategy
+        except ImportError:
+            LocalStrategy = None
 
         self.repo_id = repo_id
         self.device = device or default_device()
@@ -72,11 +77,15 @@ class Adi20DialectTagger:
         self.labels = labels_obj
 
         cache_dir = savedir or str(Path.home() / ".cache" / "nadi26_ecapa_base")
-        classifier = EncoderClassifier.from_hparams(
-            source=BASE_HPARAMS_REPO,
-            savedir=cache_dir,
-            run_opts={"device": self.device},
-        )
+        hparam_kw = {
+            "source": BASE_HPARAMS_REPO,
+            "savedir": cache_dir,
+            "run_opts": {"device": self.device},
+        }
+        # Avoid Windows WinError 1314 when creating symlinks without Administrator/Developer Mode
+        if os.name == "nt" and LocalStrategy is not None:
+            hparam_kw["local_strategy"] = LocalStrategy.COPY
+        classifier = EncoderClassifier.from_hparams(**hparam_kw)
         in_features = getattr(classifier.mods.classifier.out, "in_features", 512)
         classifier.mods.classifier.out = torch.nn.Linear(in_features, len(self.labels))
 

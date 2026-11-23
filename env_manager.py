@@ -685,32 +685,67 @@ def build_pipeline_env(
     env["PATH"] = os.pathsep.join(prefix_paths + ([existing] if existing else []))
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
+    env.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
     return env
 
 
-def check_model_caches() -> Dict[str, bool]:
+def check_model_caches(venv_dir: Optional[Path] = None) -> Dict[str, bool]:
     """Check whether required ML checkpoints exist in local user caches."""
     home = Path.home()
     panns_dir = home / "panns_data"
     hf_hub = home / ".cache" / "huggingface" / "hub"
     torch_hub = home / ".cache" / "torch" / "hub"
+    vd = Path(venv_dir) if venv_dir else get_venv_dir()
 
-    def _has_hf(repo_id: str) -> bool:
+    def _has_hf_weights(repo_id: str, min_bytes: int = 10_000_000) -> bool:
         folder = hf_hub / ("models--" + repo_id.replace("/", "--"))
-        return folder.is_dir() and any(folder.rglob("*"))
+        if not folder.is_dir():
+            return False
+        for p in folder.rglob("*"):
+            try:
+                if p.is_file() and p.suffix in (".safetensors", ".bin") and p.stat().st_size >= min_bytes:
+                    return True
+            except OSError:
+                continue
+        return False
 
     panns_ok = (
         (panns_dir / "class_labels_indices.csv").is_file()
-        and any(p.stat().st_size >= PANNS_SED_MIN_BYTES for p in panns_dir.glob("*.pth"))
+        and any(p.is_file() and p.stat().st_size >= PANNS_SED_MIN_BYTES for p in panns_dir.glob("*.pth"))
+    )
+
+    silero_ok = torch_hub.is_dir() and any(torch_hub.glob("*silero*"))
+    if not silero_ok and vd.is_dir():
+        silero_dirs = [vd / "Lib" / "site-packages" / "silero_vad" / "data"]
+        lib_dir = vd / "lib"
+        if lib_dir.is_dir():
+            silero_dirs.extend(lib_dir.glob("python*/site-packages/silero_vad/data"))
+        for sd in silero_dirs:
+            if sd.is_dir() and any(
+                (sd / fname).is_file() for fname in ("silero_vad.jit", "silero_vad.onnx")
+            ):
+                silero_ok = True
+                break
+
+    torch_ckpts = torch_hub / "checkpoints"
+    squim_ok = torch_ckpts.is_dir() and any(
+        p.is_file() and p.stat().st_size >= 1_000_000 for p in torch_ckpts.glob("*squim*")
+    )
+
+    nadi_base = home / ".cache" / "nadi26_ecapa_base"
+    nadi_ok = (
+        _has_hf_weights("NAMAA-Space/nadi26-adi20-ecapa-tdnn", min_bytes=1_000_000)
+        and (nadi_base / "hyperparams.yaml").is_file()
+        and any(p.is_file() and p.stat().st_size >= 1_000_000 for p in nadi_base.glob("*.ckpt"))
     )
 
     return {
         "panns": panns_ok,
-        "silero_vad": torch_hub.is_dir() and any(torch_hub.glob("*silero*")),
-        "cohere_int4": _has_hf("NAMAA-Space/cohere-transcribe-arabic-07-2026-int4"),
-        "audar_flash": _has_hf("audarai/Audar-ASR-V1-Flash"),
-        "nadi_dialect": _has_hf("NAMAA-Space/nadi26-adi20-ecapa-tdnn")
-        or (home / ".cache" / "nadi26_ecapa_base").is_dir(),
+        "silero_vad": silero_ok,
+        "squim": squim_ok,
+        "cohere_int4": _has_hf_weights("NAMAA-Space/cohere-transcribe-arabic-07-2026-int4", min_bytes=10_000_000),
+        "audar_flash": _has_hf_weights("audarai/Audar-ASR-V1-Flash", min_bytes=10_000_000),
+        "nadi_dialect": nadi_ok,
     }
 
 
@@ -723,7 +758,7 @@ def check_environment(
     py = venv_python(vd)
     gpu = detect_gpu()
     ffmpeg_info = find_ffmpeg(venv_dir=vd, app_root=root)
-    models = check_model_caches()
+    models = check_model_caches(venv_dir=vd)
 
     groups_status: Dict[str, dict] = {}
     for gk, gmeta in DEPENDENCY_GROUPS.items():
@@ -821,51 +856,95 @@ def check_environment(
         "groups": groups_status,
         "models": models,
         "all_deps_ready": py.is_file() and all(g["ready"] for g in groups_status.values()),
+        "all_models_cached": bool(models) and all(models.values()),
     }
 
 
 def build_model_prefetch_script() -> str:
-    """Return Python snippet executed in .venv to pre-download all pipeline checkpoints."""
+    """Return Python snippet executed in .venv to download only missing pipeline checkpoints."""
     return (
         "import sys, env_manager\n"
+        "cached = env_manager.check_model_caches()\n"
         "failed = []\n"
-        "print('1/5 Downloading PANNs AudioSet CSV & SoundEventDetection checkpoint (~327 MB)...', flush=True)\n"
-        "try:\n"
-        "    panns_ckpt = env_manager.ensure_panns_assets(log_cb=lambda m: print(m, flush=True))\n"
-        "    from panns_inference import SoundEventDetection\n"
-        "    SoundEventDetection(checkpoint_path=str(panns_ckpt), device='cpu')\n"
-        "except Exception as exc:\n"
-        "    failed.append(f'panns: {exc}')\n"
-        "    print(f'[ERROR] PANNs download failed: {exc}', flush=True)\n"
-        "print('2/5 Downloading Silero VAD...', flush=True)\n"
-        "try:\n"
-        "    from silero_vad import load_silero_vad\n"
-        "    load_silero_vad()\n"
-        "except Exception as exc:\n"
-        "    failed.append(f'silero_vad: {exc}')\n"
-        "    print(f'[ERROR] Silero VAD download failed: {exc}', flush=True)\n"
-        "print('3/5 Downloading torchaudio SQUIM_OBJECTIVE...', flush=True)\n"
-        "try:\n"
-        "    from torchaudio.pipelines import SQUIM_OBJECTIVE\n"
-        "    SQUIM_OBJECTIVE.get_model()\n"
-        "except Exception as exc:\n"
-        "    failed.append(f'squim: {exc}')\n"
-        "    print(f'[ERROR] SQUIM download failed: {exc}', flush=True)\n"
-        "print('4/5 Downloading ASR checkpoints (Cohere INT4 + Audar Flash)...', flush=True)\n"
-        "try:\n"
-        "    from huggingface_hub import snapshot_download\n"
-        "    snapshot_download('NAMAA-Space/cohere-transcribe-arabic-07-2026-int4')\n"
-        "    snapshot_download('audarai/Audar-ASR-V1-Flash')\n"
-        "except Exception as exc:\n"
-        "    failed.append(f'asr: {exc}')\n"
-        "    print(f'[ERROR] ASR download failed: {exc}', flush=True)\n"
-        "print('5/5 Downloading NADI-26 ADI-20 dialect tagger...', flush=True)\n"
-        "try:\n"
-        "    from dialect import Adi20DialectTagger\n"
-        "    Adi20DialectTagger(device='cpu').unload()\n"
-        "except Exception as exc:\n"
-        "    failed.append(f'dialect: {exc}')\n"
-        "    print(f'[ERROR] Dialect tagger download failed: {exc}', flush=True)\n"
+        "print('1/6 Checking PANNs AudioSet CSV & SoundEventDetection checkpoint (~312 MB)...', flush=True)\n"
+        "if cached.get('panns'):\n"
+        "    print('  Already cached: panns', flush=True)\n"
+        "    print('__MODEL_READY__:panns', flush=True)\n"
+        "else:\n"
+        "    print('__MODEL_DOWNLOADING__:panns', flush=True)\n"
+        "    try:\n"
+        "        panns_ckpt = env_manager.ensure_panns_assets(log_cb=lambda m: print(m, flush=True))\n"
+        "        from panns_inference import SoundEventDetection\n"
+        "        SoundEventDetection(checkpoint_path=str(panns_ckpt), device='cpu')\n"
+        "        print('__MODEL_READY__:panns', flush=True)\n"
+        "    except Exception as exc:\n"
+        "        failed.append(f'panns: {exc}')\n"
+        "        print(f'[ERROR] PANNs download failed: {exc}', flush=True)\n"
+        "print('2/6 Checking Silero VAD...', flush=True)\n"
+        "if cached.get('silero_vad'):\n"
+        "    print('  Already cached: silero_vad', flush=True)\n"
+        "    print('__MODEL_READY__:silero_vad', flush=True)\n"
+        "else:\n"
+        "    print('__MODEL_DOWNLOADING__:silero_vad', flush=True)\n"
+        "    try:\n"
+        "        from silero_vad import load_silero_vad\n"
+        "        load_silero_vad()\n"
+        "        print('__MODEL_READY__:silero_vad', flush=True)\n"
+        "    except Exception as exc:\n"
+        "        failed.append(f'silero_vad: {exc}')\n"
+        "        print(f'[ERROR] Silero VAD download failed: {exc}', flush=True)\n"
+        "print('3/6 Checking torchaudio SQUIM_OBJECTIVE...', flush=True)\n"
+        "if cached.get('squim'):\n"
+        "    print('  Already cached: squim', flush=True)\n"
+        "    print('__MODEL_READY__:squim', flush=True)\n"
+        "else:\n"
+        "    print('__MODEL_DOWNLOADING__:squim', flush=True)\n"
+        "    try:\n"
+        "        from torchaudio.pipelines import SQUIM_OBJECTIVE\n"
+        "        SQUIM_OBJECTIVE.get_model()\n"
+        "        print('__MODEL_READY__:squim', flush=True)\n"
+        "    except Exception as exc:\n"
+        "        failed.append(f'squim: {exc}')\n"
+        "        print(f'[ERROR] SQUIM download failed: {exc}', flush=True)\n"
+        "print('4/6 Checking ASR-A checkpoint (Cohere INT4)...', flush=True)\n"
+        "if cached.get('cohere_int4'):\n"
+        "    print('  Already cached: cohere_int4', flush=True)\n"
+        "    print('__MODEL_READY__:cohere_int4', flush=True)\n"
+        "else:\n"
+        "    print('__MODEL_DOWNLOADING__:cohere_int4', flush=True)\n"
+        "    try:\n"
+        "        from huggingface_hub import snapshot_download\n"
+        "        snapshot_download('NAMAA-Space/cohere-transcribe-arabic-07-2026-int4')\n"
+        "        print('__MODEL_READY__:cohere_int4', flush=True)\n"
+        "    except Exception as exc:\n"
+        "        failed.append(f'cohere_int4: {exc}')\n"
+        "        print(f'[ERROR] Cohere INT4 download failed: {exc}', flush=True)\n"
+        "print('5/6 Checking ASR-B checkpoint (Audar Flash)...', flush=True)\n"
+        "if cached.get('audar_flash'):\n"
+        "    print('  Already cached: audar_flash', flush=True)\n"
+        "    print('__MODEL_READY__:audar_flash', flush=True)\n"
+        "else:\n"
+        "    print('__MODEL_DOWNLOADING__:audar_flash', flush=True)\n"
+        "    try:\n"
+        "        from huggingface_hub import snapshot_download\n"
+        "        snapshot_download('audarai/Audar-ASR-V1-Flash')\n"
+        "        print('__MODEL_READY__:audar_flash', flush=True)\n"
+        "    except Exception as exc:\n"
+        "        failed.append(f'audar_flash: {exc}')\n"
+        "        print(f'[ERROR] Audar Flash download failed: {exc}', flush=True)\n"
+        "print('6/6 Checking NADI-26 ADI-20 dialect tagger...', flush=True)\n"
+        "if cached.get('nadi_dialect'):\n"
+        "    print('  Already cached: nadi_dialect', flush=True)\n"
+        "    print('__MODEL_READY__:nadi_dialect', flush=True)\n"
+        "else:\n"
+        "    print('__MODEL_DOWNLOADING__:nadi_dialect', flush=True)\n"
+        "    try:\n"
+        "        from dialect import Adi20DialectTagger\n"
+        "        Adi20DialectTagger(device='cpu').unload()\n"
+        "        print('__MODEL_READY__:nadi_dialect', flush=True)\n"
+        "    except Exception as exc:\n"
+        "        failed.append(f'nadi_dialect: {exc}')\n"
+        "        print(f'[ERROR] Dialect tagger download failed: {exc}', flush=True)\n"
         "if failed:\n"
         "    print('FAILED MODELS: ' + '; '.join(failed), flush=True)\n"
         "    sys.exit(1)\n"

@@ -49,16 +49,17 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence("Ctrl+S"), self, activated=self._save_active_project)
         self.refresh_video_list()
 
-        # Sync initial environment & open Pipeline directly when dependencies + compute mode are ready
+        # Sync initial environment & open Pipeline directly only when deps, compute mode, AND models are ready
         init_info = self.setup_tab.env_info()
         self.pipeline_tab.sync_environment(init_info, self.setup_tab.selected_device())
         deps_ready = bool(init_info.get("all_deps_ready", False))
+        models_ready = bool(init_info.get("all_models_cached", False))
         cuda_ok_or_cpu = (
             self.setup_tab.selected_device() == "cpu"
             or not init_info.get("gpu", {}).get("has_nvidia", False)
             or bool(init_info.get("torch_cuda_ready", False))
         )
-        if deps_ready and cuda_ok_or_cpu:
+        if deps_ready and models_ready and cuda_ok_or_cpu:
             self.tabs.setCurrentWidget(self.pipeline_tab)
         else:
             self.tabs.setCurrentWidget(self.setup_tab)

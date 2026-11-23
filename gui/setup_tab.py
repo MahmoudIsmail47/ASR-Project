@@ -144,6 +144,9 @@ class SetupTab(QWidget):
 
         self.rb_gpu = QRadioButton("GPU (CUDA)")
         self.rb_cpu = QRadioButton("CPU Only")
+        for rb in (self.rb_gpu, self.rb_cpu):
+            set_prop(rb, "pill", "true")
+            rb.setCursor(Qt.PointingHandCursor)
         self._mode_group = QButtonGroup(self)
         self._mode_group.addButton(self.rb_gpu)
         self._mode_group.addButton(self.rb_cpu)
@@ -178,7 +181,9 @@ class SetupTab(QWidget):
 
         sys_pkg_row = QHBoxLayout()
         self.chk_sys_pkgs = QCheckBox("Reuse system Python packages")
-        self.chk_sys_pkgs.setChecked(False)
+        self.chk_sys_pkgs.setChecked(True)
+        set_prop(self.chk_sys_pkgs, "toggle", "true")
+        self.chk_sys_pkgs.setCursor(Qt.PointingHandCursor)
         self.chk_sys_pkgs.setToolTip(
             "Creates .venv with --system-site-packages so already-installed global/conda "
             "packages (like CUDA PyTorch) are reused without re-downloading."
@@ -254,7 +259,7 @@ class SetupTab(QWidget):
         mod_lay = QVBoxLayout(mod_box)
         chips_row = QHBoxLayout()
         chips_row.setSpacing(6)
-        for key in ("panns", "silero_vad", "cohere_int4", "audar_flash", "nadi_dialect"):
+        for key in ("panns", "silero_vad", "squim", "cohere_int4", "audar_flash", "nadi_dialect"):
             chip = QLabel(f"{key}: not cached")
             set_prop(chip, "chip", "missing")
             self._model_chips[key] = chip
@@ -344,7 +349,40 @@ class SetupTab(QWidget):
         set_prop(self.vram_frame, "alert", res["level"])
         self.lbl_vram_banner.setText(f"<b>{res['title']}:</b> {res['message']}")
 
+    def _update_prefetch_button(self, models: dict) -> None:
+        all_cached = bool(models) and all(models.values())
+        some_cached = bool(models) and any(models.values())
+        if all_cached:
+            self.btn_prefetch_models.setText("All Models Cached (Verify)")
+            set_prop(self.btn_prefetch_models, "variant", "")
+        elif some_cached:
+            self.btn_prefetch_models.setText("3. Download Missing Models")
+            set_prop(self.btn_prefetch_models, "variant", "primary")
+        else:
+            self.btn_prefetch_models.setText("3. Pre-download All Models (~3.6 GB)")
+            set_prop(self.btn_prefetch_models, "variant", "primary")
+
     def _append_log(self, line: str) -> None:
+        if line.startswith("__MODEL_DOWNLOADING__:"):
+            key = line.split(":", 1)[1].strip()
+            chip = self._model_chips.get(key)
+            if chip is not None:
+                chip.setText(f"{key}: downloading...")
+                set_prop(chip, "chip", "downloading")
+            return
+        if line.startswith("__MODEL_READY__:"):
+            key = line.split(":", 1)[1].strip()
+            chip = self._model_chips.get(key)
+            if chip is not None:
+                chip.setText(f"{key}: cached")
+                set_prop(chip, "chip", "cached")
+            models = self._env_info.setdefault("models", {})
+            models[key] = True
+            self._env_info["all_models_cached"] = all(
+                bool(models.get(k, False)) for k in self._model_chips
+            )
+            self._update_prefetch_button(models)
+            return
         self.log_view.appendPlainText(line)
 
     def _set_busy(self, busy: bool) -> None:
@@ -455,14 +493,7 @@ class SetupTab(QWidget):
             chip.setText(f"{key}: {'cached' if ok else 'not cached'}")
             set_prop(chip, "chip", "cached" if ok else "missing")
 
-        all_models_cached = bool(info["models"]) and all(info["models"].values())
-        if all_models_cached:
-            self.btn_prefetch_models.setText("All Models Cached (Verify)")
-            set_prop(self.btn_prefetch_models, "variant", "")
-        else:
-            self.btn_prefetch_models.setText("3. Pre-download All Models (~3.6 GB)")
-            set_prop(self.btn_prefetch_models, "variant", "primary")
-
+        self._update_prefetch_button(info["models"])
         self.environment_changed.emit(info)
 
     def _render_dep_table(self, info: dict) -> None:
