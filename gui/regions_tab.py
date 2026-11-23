@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (
 
 import env_manager
 from gui.spectrogram_widget import SpectrogramCanvas
-from gui.theme import set_prop
+from gui.theme import set_hint, set_prop
 from gui.workers import SpectrogramWorker, SubprocessWorker, shutdown_spectrogram_servers
 from project_state import CorpusProject, REGION_LABELS, compute_region_window_start
 
@@ -74,21 +74,25 @@ class RegionsTab(QWidget):
         nav_col.setSpacing(4)
 
         nav = QHBoxLayout()
-        nav.addWidget(QLabel("Window Start (s):"))
+        lbl_t0 = QLabel("Window Start (s):")
+        nav.addWidget(lbl_t0)
         self.spn_t0 = QDoubleSpinBox()
         self.spn_t0.setRange(0.0, 86400.0)
         self.spn_t0.setDecimals(1)
         self.spn_t0.setSingleStep(10.0)
         self.spn_t0.editingFinished.connect(self.render_window)
+        set_hint("Start timestamp (seconds) of the visible spectrogram window. Press Enter or click Load Window.", lbl_t0, self.spn_t0)
         nav.addWidget(self.spn_t0)
 
-        nav.addWidget(QLabel("Span (s):"))
+        lbl_span = QLabel("Span (s):")
+        nav.addWidget(lbl_span)
         self.spn_span = QDoubleSpinBox()
         self.spn_span.setRange(5.0, 600.0)
         self.spn_span.setDecimals(0)
         self.spn_span.setValue(60.0)
         self.spn_span.setSingleStep(15.0)
         self.spn_span.editingFinished.connect(self.render_window)
+        set_hint("Width of the visible spectrogram window in seconds (smaller = zoomed in).", lbl_span, self.spn_span)
         nav.addWidget(self.spn_span)
 
         self.btn_render = QPushButton("Load Window")
@@ -105,6 +109,10 @@ class RegionsTab(QWidget):
         self.btn_play_reg = QPushButton("Play Selected Region")
         set_prop(self.btn_play_reg, "variant", "primary")
         self.btn_stop = QPushButton("Stop")
+        set_hint("Re-render the spectrogram for the current Window Start and Span.", self.btn_render)
+        set_hint("Halve the visible time span to zoom in closer (or Ctrl+Wheel up on canvas).", self.btn_zoom_in)
+        set_hint("Double the visible time span to zoom out wider (or Ctrl+Wheel down on canvas).", self.btn_zoom_out)
+        set_hint("Play audio for the currently highlighted region.", self.btn_play_reg)
 
         self.btn_render.clicked.connect(self.render_window)
         self.btn_prev_reg.clicked.connect(lambda: self._step_region(-1))
@@ -186,23 +194,27 @@ class RegionsTab(QWidget):
         ed_lay = QVBoxLayout(ed_box)
 
         row_lbl = QHBoxLayout()
-        row_lbl.addWidget(QLabel("Label:"))
+        lbl_rl = QLabel("Label:")
+        row_lbl.addWidget(lbl_rl)
         self.cmb_label = QComboBox()
         self.cmb_label.addItems(REGION_LABELS)
         self.btn_apply_lbl = QPushButton("Apply Label")
         set_prop(self.btn_apply_lbl, "variant", "primary")
         self.btn_apply_lbl.clicked.connect(self._apply_label)
+        set_hint("Manually override the class of the selected region (speech, music, silence, or mixed).", lbl_rl, self.cmb_label, self.btn_apply_lbl)
         row_lbl.addWidget(self.cmb_label, 1)
         row_lbl.addWidget(self.btn_apply_lbl)
         ed_lay.addLayout(row_lbl)
 
         row_sp = QHBoxLayout()
-        row_sp.addWidget(QLabel("Split at (s):"))
+        lbl_rsp = QLabel("Split at (s):")
+        row_sp.addWidget(lbl_rsp)
         self.spn_split = QDoubleSpinBox()
         self.spn_split.setRange(0.0, 86400.0)
         self.spn_split.setDecimals(2)
         self.btn_split = QPushButton("Split Region")
         self.btn_split.clicked.connect(self._split_region)
+        set_hint("Timestamp where the selected region will be split into two (clicking the spectrogram fills this automatically).", lbl_rsp, self.spn_split, self.btn_split)
         row_sp.addWidget(self.spn_split, 1)
         row_sp.addWidget(self.btn_split)
         ed_lay.addLayout(row_sp)
@@ -213,6 +225,8 @@ class RegionsTab(QWidget):
         set_prop(self.btn_delete, "variant", "danger")
         self.btn_merge.clicked.connect(self._merge_next)
         self.btn_delete.clicked.connect(self._delete_region)
+        set_hint("Merge the selected region with the immediately following region.", self.btn_merge)
+        set_hint("Delete the selected region (undoable with Ctrl+Z).", self.btn_delete)
         row_ops.addWidget(self.btn_merge)
         row_ops.addWidget(self.btn_delete)
         ed_lay.addLayout(row_ops)
@@ -228,7 +242,9 @@ class RegionsTab(QWidget):
         self.cmb_add_lbl.addItems(REGION_LABELS)
         self.btn_add = QPushButton("Add Region")
         self.btn_add.clicked.connect(self._add_region)
-        row_add.addWidget(QLabel("Add:"))
+        lbl_radd = QLabel("Add:")
+        set_hint("Insert a new manual region using [start s, end s] and class label.", lbl_radd, self.spn_add_s, self.spn_add_e, self.cmb_add_lbl, self.btn_add)
+        row_add.addWidget(lbl_radd)
         row_add.addWidget(self.spn_add_s)
         row_add.addWidget(self.spn_add_e)
         row_add.addWidget(self.cmb_add_lbl)
@@ -237,6 +253,7 @@ class RegionsTab(QWidget):
 
         self.btn_resegment = QPushButton("Re-segment Selected Region (Step 4, Preserves Untouched IDs)")
         set_prop(self.btn_resegment, "variant", "primary")
+        set_hint("Re-cut ONLY this region into 5-15 s segments without changing any other region's IDs or transcripts.", self.btn_resegment)
         self.btn_resegment.clicked.connect(self._resegment_selected)
         ed_lay.addWidget(self.btn_resegment)
 
@@ -255,36 +272,60 @@ class RegionsTab(QWidget):
             sp.valueChanged.connect(self._on_threshold_changed)
             return sp
 
-        self.spn_t_sp = _make_prob_spin(
-            0.40, "Minimum PANNs Speech score for clean speech regions (default 0.40)."
+        tip_sp = (
+            "Minimum PANNs Speech score (default 0.40) for speech without music.\n"
+            "- Lower if quiet talking is missed or called silence.\n"
+            "- Raise if breaths or noise trigger false speech."
         )
-        self.spn_t_mu = _make_prob_spin(
-            0.40, "Minimum PANNs Music score to treat background/music as active (default 0.40)."
+        tip_mu = (
+            "Minimum PANNs Music score (default 0.40) to treat music as active.\n"
+            "- Raise if clean speech gets mislabeled as mixed/music.\n"
+            "- Lower if quiet background music is missed."
         )
-        self.spn_t_sp_mixed = _make_prob_spin(
-            0.25,
-            "Speech threshold when music is active: lower if talking over music gets mislabeled as music (default 0.25).",
+        tip_mix = (
+            "Speech threshold when music is playing (default 0.25).\n"
+            "- Lower (0.15-0.20) if talking over music gets labeled 'music'.\n"
+            "- Raise (0.30-0.40) if instrumental music leaks into 'mixed'."
         )
-        self.spn_t_sing = _make_prob_spin(
-            0.30,
-            "Singing guard: raise if soft speech over music gets marked music; lower if singing gets marked mixed (default 0.30).",
+        tip_sing = (
+            "Singing guard cutoff (default 0.30). High PANNs Singing keeps vocals as 'music' so ASR skips songs.\n"
+            "- Lower (0.20-0.25) if singing leaks into 'mixed'.\n"
+            "- Raise (0.40-0.55) if animated speech over music gets called 'music'."
         )
+        tip_mdur = (
+            "Minimum region length in seconds (default 1.5 s). Shorter flickers automatically merge into their best neighbor."
+        )
+
+        self.spn_t_sp = _make_prob_spin(0.40, tip_sp)
+        self.spn_t_mu = _make_prob_spin(0.40, tip_mu)
+        self.spn_t_sp_mixed = _make_prob_spin(0.25, tip_mix)
+        self.spn_t_sing = _make_prob_spin(0.30, tip_sing)
         self.spn_min_dur = QDoubleSpinBox()
         self.spn_min_dur.setRange(0.2, 10.0)
         self.spn_min_dur.setSingleStep(0.5)
         self.spn_min_dur.setDecimals(1)
         self.spn_min_dur.setValue(1.5)
-        self.spn_min_dur.setToolTip("Regions shorter than this (s) merge into their best neighbor.")
 
-        thr_lay.addWidget(QLabel("Speech (t_sp):"), 0, 0)
+        lbl_t_sp = QLabel("Speech (t_sp):")
+        lbl_t_mu = QLabel("Music (t_mu):")
+        lbl_t_mix = QLabel("Talk-in-Music:")
+        lbl_t_sing = QLabel("Singing Guard:")
+        lbl_mdur = QLabel("Min Dur (s):")
+        set_hint(tip_sp, lbl_t_sp, self.spn_t_sp)
+        set_hint(tip_mu, lbl_t_mu, self.spn_t_mu)
+        set_hint(tip_mix, lbl_t_mix, self.spn_t_sp_mixed)
+        set_hint(tip_sing, lbl_t_sing, self.spn_t_sing)
+        set_hint(tip_mdur, lbl_mdur, self.spn_min_dur)
+
+        thr_lay.addWidget(lbl_t_sp, 0, 0)
         thr_lay.addWidget(self.spn_t_sp, 0, 1)
-        thr_lay.addWidget(QLabel("Music (t_mu):"), 0, 2)
+        thr_lay.addWidget(lbl_t_mu, 0, 2)
         thr_lay.addWidget(self.spn_t_mu, 0, 3)
-        thr_lay.addWidget(QLabel("Talk-in-Music:"), 1, 0)
+        thr_lay.addWidget(lbl_t_mix, 1, 0)
         thr_lay.addWidget(self.spn_t_sp_mixed, 1, 1)
-        thr_lay.addWidget(QLabel("Singing Guard:"), 1, 2)
+        thr_lay.addWidget(lbl_t_sing, 1, 2)
         thr_lay.addWidget(self.spn_t_sing, 1, 3)
-        thr_lay.addWidget(QLabel("Min Dur (s):"), 2, 0)
+        thr_lay.addWidget(lbl_mdur, 2, 0)
         thr_lay.addWidget(self.spn_min_dur, 2, 1)
 
         self.btn_reclassify = QPushButton("Re-classify Regions (Instant)")

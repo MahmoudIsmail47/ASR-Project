@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
 )
 
 import env_manager
-from gui.theme import set_prop
+from gui.theme import set_hint, set_prop
 from gui.workers import SubprocessWorker
 from project_state import (
     discover_videos,
@@ -75,14 +75,23 @@ class PipelineTab(QWidget):
         src_box.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
         src_lay = QGridLayout(src_box)
 
-        src_lay.addWidget(QLabel("Video URL:"), 0, 0)
+        lbl_url = QLabel("Video URL:")
+        src_lay.addWidget(lbl_url, 0, 0)
         url_row = QHBoxLayout()
         self.txt_url = QLineEdit()
         self.txt_url.setPlaceholderText("Paste video URL...")
         self.txt_save_name = QLineEdit()
         self.txt_save_name.setPlaceholderText("Optional folder/video name...")
         self.txt_save_name.setMaximumWidth(200)
-        self.txt_save_name.setToolTip("Optional: save the downloaded/imported video and its folder under this name immediately.")
+        set_hint(
+            "Paste a YouTube or online video URL to download (<=360p video + best audio). "
+            "Already-downloaded URLs are reused automatically without re-downloading.",
+            lbl_url, self.txt_url,
+        )
+        set_hint(
+            "Optional: save the downloaded or imported video and its folder under this custom name.",
+            self.txt_save_name,
+        )
         url_row.addWidget(self.txt_url, 1)
         url_row.addWidget(self.txt_save_name)
         src_lay.addLayout(url_row, 0, 1)
@@ -96,9 +105,11 @@ class PipelineTab(QWidget):
         step1_row.addWidget(self.btn_import_local)
         src_lay.addLayout(step1_row, 0, 2)
 
-        src_lay.addWidget(QLabel("Active Video Folder:"), 1, 0)
+        lbl_vfolder = QLabel("Active Video Folder:")
+        src_lay.addWidget(lbl_vfolder, 1, 0)
         self.cmb_video = QComboBox()
         self.cmb_video.currentIndexChanged.connect(self._on_video_combo_changed)
+        set_hint("Select which video folder under data/ to run or inspect.", lbl_vfolder, self.cmb_video)
         src_lay.addWidget(self.cmb_video, 1, 1)
         browse_row = QHBoxLayout()
         self.btn_browse = QPushButton("Browse...")
@@ -124,39 +135,59 @@ class PipelineTab(QWidget):
         opt_box.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
         opt_lay = QGridLayout(opt_box)
 
-        opt_lay.addWidget(QLabel("SNR Threshold (dB):"), 0, 0)
+        lbl_snr = QLabel("SNR Threshold (dB):")
+        opt_lay.addWidget(lbl_snr, 0, 0)
         self.spn_snr_thr = QDoubleSpinBox()
         self.spn_snr_thr.setRange(-10.0, 45.0)
         self.spn_snr_thr.setValue(20.0)
         self.spn_snr_thr.setSingleStep(1.0)
+        set_hint(
+            "Clean vs. noisy cutoff in dB (Step 5). Segments >= cutoff are labeled 'clean'; lower are 'noisy'. "
+            "Default 20 dB; lower to 15-18 dB if clean lectures sound slightly reverberant.",
+            lbl_snr, self.spn_snr_thr,
+        )
         opt_lay.addWidget(self.spn_snr_thr, 0, 1)
 
-        opt_lay.addWidget(QLabel("CER Auto-Agree:"), 0, 2)
+        lbl_cer = QLabel("CER Auto-Agree:")
+        opt_lay.addWidget(lbl_cer, 0, 2)
         self.spn_cer = QDoubleSpinBox()
         self.spn_cer.setRange(0.0, 0.5)
         self.spn_cer.setDecimals(3)
         self.spn_cer.setValue(0.020)
         self.spn_cer.setSingleStep(0.005)
+        set_hint(
+            "Maximum Character Error Rate (0.02 = 2%) between ASR-A and ASR-B to auto-accept without human review. "
+            "Lower = stricter accuracy; raise = fewer segments sent to review.",
+            lbl_cer, self.spn_cer,
+        )
         opt_lay.addWidget(self.spn_cer, 0, 3)
 
-        opt_lay.addWidget(QLabel("Max Word Diff (Review):"), 0, 4)
+        lbl_wdiff = QLabel("Max Word Diff (Review):")
+        opt_lay.addWidget(lbl_wdiff, 0, 4)
         self.spn_wdiff = QSpinBox()
         self.spn_wdiff.setRange(0, 20)
         self.spn_wdiff.setValue(3)
+        set_hint(
+            "Maximum differing words between ASR-A and ASR-B labeled 'needs_review' for human A/B picking (default 3). "
+            "Segments with more differences are marked 'difficult'.",
+            lbl_wdiff, self.spn_wdiff,
+        )
         opt_lay.addWidget(self.spn_wdiff, 0, 5)
 
-        opt_lay.addWidget(QLabel("ASR Model A:"), 1, 0)
+        lbl_ma = QLabel("ASR Model A:")
+        opt_lay.addWidget(lbl_ma, 1, 0)
         self.txt_model_a = QLineEdit("NAMAA-Space/cohere-transcribe-arabic-07-2026-int4")
         self.txt_model_a.setReadOnly(True)
         self.txt_model_a.setFocusPolicy(Qt.NoFocus)
-        self.txt_model_a.setToolTip("Configured ASR Model A checkpoint (locked)")
+        set_hint("Configured primary Arabic ASR checkpoint (4-bit quantized, locked).", lbl_ma, self.txt_model_a)
         opt_lay.addWidget(self.txt_model_a, 1, 1, 1, 2)
 
-        opt_lay.addWidget(QLabel("ASR Model B:"), 1, 3)
+        lbl_mb = QLabel("ASR Model B:")
+        opt_lay.addWidget(lbl_mb, 1, 3)
         self.txt_model_b = QLineEdit("audarai/Audar-ASR-V1-Flash")
         self.txt_model_b.setReadOnly(True)
         self.txt_model_b.setFocusPolicy(Qt.NoFocus)
-        self.txt_model_b.setToolTip("Configured ASR Model B checkpoint (locked)")
+        set_hint("Configured secondary Arabic ASR checkpoint (Audar Flash, locked).", lbl_mb, self.txt_model_b)
         opt_lay.addWidget(self.txt_model_b, 1, 4, 1, 2)
 
         self.chk_squim = QCheckBox("Use torchaudio SQUIM (Step 5)")
@@ -165,6 +196,19 @@ class PipelineTab(QWidget):
         self.chk_dialect.setChecked(True)
         self.chk_4bit = QCheckBox("Force 4-bit Runtime Quantization")
         self.chk_4bit.setChecked(False)
+        set_hint(
+            "Enable torchaudio neural SQUIM (SI-SDR/STOI/PESQ) as the 3rd SNR estimator in Step 5; "
+            "resolves Energy vs. WADA disagreements on speech over music.",
+            self.chk_squim,
+        )
+        set_hint(
+            "Run NADI-26 ADI-20 dialect tagging and VoxCeleb speaker-cluster pooling in Step 6b.",
+            self.chk_dialect,
+        )
+        set_hint(
+            "Quantize Model B / unquantized checkpoints to 4-bit at load time to save VRAM (only needed for non-INT4 larger models).",
+            self.chk_4bit,
+        )
         for chk in (self.chk_squim, self.chk_dialect, self.chk_4bit):
             set_prop(chk, "toggle", "true")
             chk.setCursor(Qt.PointingHandCursor)
@@ -173,28 +217,42 @@ class PipelineTab(QWidget):
         opt_lay.addWidget(self.chk_dialect, 2, 2, 1, 2)
         opt_lay.addWidget(self.chk_4bit, 2, 4, 1, 2)
 
-        opt_lay.addWidget(QLabel("Model B Batch Size:"), 3, 0)
+        lbl_bs = QLabel("Model B Batch Size:")
+        opt_lay.addWidget(lbl_bs, 3, 0)
         self.spn_bs = QSpinBox()
         self.spn_bs.setRange(1, 32)
         self.spn_bs.setValue(1)
+        set_hint(
+            "Segments processed together in Model B. Keep at 1 on 4 GB GPUs to prevent CUDA out-of-memory; "
+            "raise (e.g. 4-8) on 12+ GB GPUs for faster speed.",
+            lbl_bs, self.spn_bs,
+        )
         opt_lay.addWidget(self.spn_bs, 3, 1)
 
-        opt_lay.addWidget(QLabel("Run Device:"), 3, 2)
+        lbl_dev = QLabel("Run Device:")
+        opt_lay.addWidget(lbl_dev, 3, 2)
         self.cmb_device = QComboBox()
         self.cmb_device.addItem("GPU (CUDA)", "cuda")
         self.cmb_device.addItem("CPU", "cpu")
+        set_hint(
+            "Hardware device used for Steps 3, 5, 6a, and 6b (GPU CUDA is much faster; CPU is fallback).",
+            lbl_dev, self.cmb_device,
+        )
         opt_lay.addWidget(self.cmb_device, 3, 3)
 
-        opt_lay.addWidget(QLabel("Speaker Cluster Sim:"), 3, 4)
+        lbl_dsim = QLabel("Speaker Cluster Sim:")
+        opt_lay.addWidget(lbl_dsim, 3, 4)
         self.spn_dialect_sim = QDoubleSpinBox()
         self.spn_dialect_sim.setRange(0.10, 0.90)
         self.spn_dialect_sim.setSingleStep(0.05)
         self.spn_dialect_sim.setDecimals(2)
         self.spn_dialect_sim.setValue(0.38)
-        self.spn_dialect_sim.setToolTip(
-            "Cosine similarity threshold for grouping segments by speaker (spkrec-ecapa-voxceleb). "
-            "Raise (0.50-0.60) if different speakers merge into 1 cluster; lower (0.30-0.35) if one speaker splits. "
-            "Re-running Step 6b re-clusters instantly from cache."
+        set_hint(
+            "How similar two voice embeddings must be (0.10-0.90) to be grouped as the same speaker before pooling dialects.\n"
+            "- Raise (0.45-0.60) if different speakers are getting merged into one cluster.\n"
+            "- Lower (0.28-0.35) if one speaker is splitting into too many clusters.\n"
+            "Re-running Step 6b re-clusters in seconds from cache.",
+            lbl_dsim, self.spn_dialect_sim,
         )
         opt_lay.addWidget(self.spn_dialect_sim, 3, 5)
 

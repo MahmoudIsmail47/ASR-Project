@@ -472,7 +472,23 @@ QScrollBar[timeline="true"]::handle:horizontal {
 QScrollBar[timeline="true"]::handle:horizontal:hover {
     background: #60A5FA;
 }
+
+QToolTip {
+    background-color: #0F172A;
+    color: #F8FAFC;
+    border: 1px solid #3B82F6;
+    border-radius: 5px;
+    padding: 6px 8px;
+    font-size: 12px;
+}
 """
+
+
+def set_hint(tip: str, *widgets) -> None:
+    """Attach the same plain-English hover tooltip to one or more related widgets/labels."""
+    for w in widgets:
+        if w is not None:
+            w.setToolTip(tip)
 
 
 def set_prop(widget, name: str, value: str) -> None:

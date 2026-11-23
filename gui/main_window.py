@@ -28,7 +28,7 @@ from gui.pipeline_tab import PipelineTab
 from gui.regions_tab import RegionsTab
 from gui.review_tab import ReviewTab
 from gui.setup_tab import SetupTab
-from gui.theme import apply_pointer_cursors, apply_theme, set_prop
+from gui.theme import apply_pointer_cursors, apply_theme, set_hint, set_prop
 from project_state import (
     CorpusProject,
     discover_videos,
@@ -135,6 +135,23 @@ class MainWindow(QMainWindow):
             self.btn_reload, self.btn_save, self.lbl_timer, self.btn_pause_timer, self.lbl_dirty,
         ):
             bar.addWidget(w)
+
+        set_hint(
+            "Name recorded in 'edited_by' and audit_log.jsonl for every manual change you make.",
+            lbl_ann, self.txt_annotator,
+        )
+        set_hint(
+            "Active video project folder loaded across Pipeline, Spectrogram, and Segment Review.",
+            lbl_vid, self.cmb_project,
+        )
+        set_hint("Browse and open any existing video folder under data/.", self.btn_open_folder)
+        set_hint("Rename the active video folder, media file, and all segment IDs/CSVs.", self.btn_rename)
+        set_hint("Re-scan data/ and reload the active project from disk.", self.btn_reload)
+        set_hint("Save all region edits, segment overrides, and review timer to disk (Ctrl+S).", self.btn_save)
+        set_hint(
+            "Pause or resume counting your active annotation minutes (used in the Step 7/IEEE review-time metric).",
+            self.lbl_timer, self.btn_pause_timer,
+        )
         root.addWidget(top_card)
 
         # 4 Tabs (double && escapes Qt mnemonic underscores)

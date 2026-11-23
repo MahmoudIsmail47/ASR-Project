@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (
 )
 
 import env_manager
-from gui.theme import set_prop
+from gui.theme import set_hint, set_prop
 from gui.workers import SubprocessWorker
 
 
@@ -140,13 +140,19 @@ class SetupTab(QWidget):
         mode_col.setSpacing(6)
 
         mode_lay = QHBoxLayout()
-        mode_lay.addWidget(QLabel("<b>Compute Mode:</b>"))
+        lbl_mode = QLabel("<b>Compute Mode:</b>")
+        mode_lay.addWidget(lbl_mode)
 
         self.rb_gpu = QRadioButton("GPU (CUDA)")
         self.rb_cpu = QRadioButton("CPU Only")
         for rb in (self.rb_gpu, self.rb_cpu):
             set_prop(rb, "pill", "true")
             rb.setCursor(Qt.PointingHandCursor)
+        set_hint(
+            "Choose GPU (CUDA) for fast Steps 3/5/6 inference (4 GB+ VRAM with default INT4/Flash models), "
+            "or CPU Only if no NVIDIA GPU is available.",
+            lbl_mode, self.rb_gpu, self.rb_cpu,
+        )
         self._mode_group = QButtonGroup(self)
         self._mode_group.addButton(self.rb_gpu)
         self._mode_group.addButton(self.rb_cpu)
@@ -161,10 +167,11 @@ class SetupTab(QWidget):
         self.cmb_cuda.setEditable(True)
         self.cmb_cuda.setInsertPolicy(QComboBox.NoInsert)
         self.cmb_cuda.setMinimumWidth(260)
-        self.cmb_cuda.setToolTip(
+        set_hint(
             "Auto-matched to your existing NVIDIA driver/CUDA. You can also pick or type "
             "any PyTorch tag (e.g. cu132, cu130, cu128); falls back automatically if a "
-            "wheel index is unavailable."
+            "wheel index is unavailable.",
+            self.lbl_cuda_wheel, self.cmb_cuda,
         )
         for tag, label in env_manager.get_cuda_wheel_options():
             self.cmb_cuda.addItem(label, tag)
@@ -184,9 +191,10 @@ class SetupTab(QWidget):
         self.chk_sys_pkgs.setChecked(True)
         set_prop(self.chk_sys_pkgs, "toggle", "true")
         self.chk_sys_pkgs.setCursor(Qt.PointingHandCursor)
-        self.chk_sys_pkgs.setToolTip(
+        set_hint(
             "Creates .venv with --system-site-packages so already-installed global/conda "
-            "packages (like CUDA PyTorch) are reused without re-downloading."
+            "packages (like CUDA PyTorch) are reused without re-downloading.",
+            self.chk_sys_pkgs, sys_pkg_hint,
         )
         sys_pkg_hint = QLabel(
             "(Optional: lets .venv reuse existing global/conda packages such as CUDA PyTorch)"
@@ -230,6 +238,10 @@ class SetupTab(QWidget):
 
         for b in (self.btn_refresh, self.btn_create_venv, self.btn_install_all, self.btn_ffmpeg_shim, self.btn_cancel):
             btn_row.addWidget(b)
+        set_hint("Create or repair the app's isolated .venv Python environment.", self.btn_create_venv)
+        set_hint("Install every missing Python package group into .venv.", self.btn_install_all)
+        set_hint("Create a local ffmpeg shim inside bin/ using imageio-ffmpeg if system ffmpeg is missing.", self.btn_ffmpeg_shim)
+        set_hint("Pre-download PANNs, Silero VAD, SQUIM, Cohere INT4, Audar Flash, and NADI-26 checkpoints into cache.", self.btn_prefetch_models)
         sys_lay.addLayout(btn_row)
         root.addWidget(sys_box)
 

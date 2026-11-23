@@ -33,7 +33,7 @@ from PySide6.QtWidgets import (
 )
 
 import env_manager
-from gui.theme import apply_pointer_cursors, set_prop
+from gui.theme import apply_pointer_cursors, set_hint, set_prop
 from gui.workers import SubprocessWorker
 from project_state import (
     CorpusProject,
@@ -327,23 +327,30 @@ class ReviewTab(QWidget):
         fc_lay.setSpacing(6)
 
         flt = QHBoxLayout()
-        flt.addWidget(QLabel("Status:"))
+        lbl_st_f = QLabel("Status:")
+        flt.addWidget(lbl_st_f)
         self.cmb_status = QComboBox()
         self.cmb_status.addItems(["All", "needs_review", "difficult", "accepted", "pending", "no_asr"])
+        set_hint("Filter segments by ASR review state (clear 'needs_review' before final export).", lbl_st_f, self.cmb_status)
         flt.addWidget(self.cmb_status)
 
-        flt.addWidget(QLabel("Label:"))
+        lbl_lb_f = QLabel("Label:")
+        flt.addWidget(lbl_lb_f)
         self.cmb_label_flt = QComboBox()
         self.cmb_label_flt.addItems(["All", "speech", "mixed", "music"])
+        set_hint("Filter items by acoustic region type (speech, mixed, or music).", lbl_lb_f, self.cmb_label_flt)
         flt.addWidget(self.cmb_label_flt)
 
         self.chk_forced = QCheckBox("Forced Cuts Only")
         self.chk_snr_dis = QCheckBox("SNR Disagreements")
+        set_hint("Show only segments where Step 4 had to cut without a clear pause (check start/end audio!).", self.chk_forced)
+        set_hint("Show only segments where Energy, WADA, and SQUIM disagreed strongly near the SNR cutoff.", self.chk_snr_dis)
         for chk in (self.chk_forced, self.chk_snr_dis):
             set_prop(chk, "toggle", "true")
             chk.setCursor(Qt.PointingHandCursor)
         self.txt_search = QLineEdit()
         self.txt_search.setPlaceholderText("Search seg_id, dialect, or transcript...")
+        set_hint("Filter by segment ID, dialect code (e.g. EGY, LIB), or text inside ASR-A/ASR-B/final transcript.", self.txt_search)
         flt.addWidget(self.chk_forced)
         flt.addWidget(self.chk_snr_dis)
         flt.addWidget(self.txt_search, 1)
@@ -413,6 +420,9 @@ class ReviewTab(QWidget):
         self.btn_stop.clicked.connect(self._stop_playback)
         self.btn_cut_start.clicked.connect(lambda: self._play_cut("start"))
         self.btn_cut_end.clicked.connect(lambda: self._play_cut("end"))
+        set_hint("Play the full selected segment audio (Space).", self.btn_play)
+        set_hint("Play +/-1.5 s around the segment start boundary to check for mid-word cuts.", self.btn_cut_start)
+        set_hint("Play +/-1.5 s around the segment end boundary to check for mid-word cuts.", self.btn_cut_end)
         for b in (self.btn_play, self.btn_stop, self.btn_cut_start, self.btn_cut_end):
             play_lay.addWidget(b)
         rlay.addWidget(play_box)
@@ -421,23 +431,29 @@ class ReviewTab(QWidget):
         meta_box = QGroupBox("Boundaries, Label, SNR && Dialect Overrides")
         meta_lay = QGridLayout(meta_box)
 
-        meta_lay.addWidget(QLabel("Start (s):"), 0, 0)
+        lbl_s_s = QLabel("Start (s):")
+        meta_lay.addWidget(lbl_s_s, 0, 0)
         self.spn_start = QDoubleSpinBox()
         self.spn_start.setRange(0.0, 86400.0)
         self.spn_start.setDecimals(3)
+        set_hint("Adjusted segment start time (seconds); click Move Bounds to re-slice the WAV.", lbl_s_s, self.spn_start)
         meta_lay.addWidget(self.spn_start, 0, 1)
 
-        meta_lay.addWidget(QLabel("End (s):"), 0, 2)
+        lbl_s_e = QLabel("End (s):")
+        meta_lay.addWidget(lbl_s_e, 0, 2)
         self.spn_end = QDoubleSpinBox()
         self.spn_end.setRange(0.0, 86400.0)
         self.spn_end.setDecimals(3)
+        set_hint("Adjusted segment end time (seconds); click Move Bounds to re-slice the WAV.", lbl_s_e, self.spn_end)
         meta_lay.addWidget(self.spn_end, 0, 3)
 
         self.btn_move = QPushButton("Move Bounds")
         self.btn_move.clicked.connect(self._move_segment)
+        set_hint("Re-slice the WAV file to the new Start/End timestamps (logs edit + undoable).", self.btn_move)
         meta_lay.addWidget(self.btn_move, 0, 4)
 
-        meta_lay.addWidget(QLabel("Split at (s):"), 1, 0)
+        lbl_s_sp = QLabel("Split at (s):")
+        meta_lay.addWidget(lbl_s_sp, 1, 0)
         self.spn_split = QDoubleSpinBox()
         self.spn_split.setRange(0.0, 86400.0)
         self.spn_split.setDecimals(3)
@@ -447,6 +463,10 @@ class ReviewTab(QWidget):
         self.btn_del = QPushButton("Delete")
         set_prop(self.btn_del, "variant", "danger")
         self.btn_add = QPushButton("Add New")
+        set_hint("Split this segment into two WAVs at the given timestamp.", lbl_s_sp, self.spn_split, self.btn_split)
+        set_hint("Combine this segment with the next segment in the timeline.", self.btn_merge)
+        set_hint("Delete this segment and remove its WAV slice (undoable with Ctrl+Z).", self.btn_del)
+        set_hint("Create a new manual segment using the current Start (s) and End (s) values.", self.btn_add)
         self.btn_split.clicked.connect(self._split_segment)
         self.btn_merge.clicked.connect(self._merge_next)
         self.btn_del.clicked.connect(self._delete_segment)
@@ -458,20 +478,24 @@ class ReviewTab(QWidget):
         row_da.addWidget(self.btn_add)
         meta_lay.addLayout(row_da, 1, 4)
 
-        meta_lay.addWidget(QLabel("Class Label:"), 2, 0)
+        lbl_s_lbl = QLabel("Class Label:")
+        meta_lay.addWidget(lbl_s_lbl, 2, 0)
         self.cmb_seg_lbl = QComboBox()
         self.cmb_seg_lbl.addItems(SEGMENT_LABELS)
         self.btn_seg_lbl = QPushButton("Set Label")
         self.btn_seg_lbl.clicked.connect(self._set_label)
+        set_hint("Manually override whether this segment is speech, mixed (speech+music), or music.", lbl_s_lbl, self.cmb_seg_lbl, self.btn_seg_lbl)
         meta_lay.addWidget(self.cmb_seg_lbl, 2, 1)
         meta_lay.addWidget(self.btn_seg_lbl, 2, 2)
 
-        meta_lay.addWidget(QLabel("SNR Override:"), 2, 3)
+        lbl_s_snr = QLabel("SNR Override:")
+        meta_lay.addWidget(lbl_s_snr, 2, 3)
         snr_row = QHBoxLayout()
         self.cmb_snr = QComboBox()
         self.cmb_snr.addItems(SNR_LABELS)
         self.btn_snr = QPushButton("Set SNR")
         self.btn_snr.clicked.connect(self._set_snr)
+        set_hint("Override clean/noisy quality tag when the automatic SNR estimate disagrees with what you hear.", lbl_s_snr, self.cmb_snr, self.btn_snr)
         snr_row.addWidget(self.cmb_snr)
         snr_row.addWidget(self.btn_snr)
         meta_lay.addLayout(snr_row, 2, 4)
@@ -481,12 +505,14 @@ class ReviewTab(QWidget):
         meta_lay.addWidget(self.lbl_snr_detail, 3, 0, 1, 3)
 
         d_row = QHBoxLayout()
-        d_row.addWidget(QLabel("Dialect:"))
+        lbl_s_d = QLabel("Dialect:")
+        d_row.addWidget(lbl_s_d)
         self.txt_dialect = QLineEdit()
         self.txt_dialect.setMaximumWidth(80)
         self.btn_dialect = QPushButton("Set")
         self.btn_dialect.setToolTip("Override dialect for the currently selected segment.")
         self.btn_dialect.clicked.connect(self._set_dialect)
+        set_hint("Enter a 3-letter dialect code (e.g. EGY, LIB, MSA, SYR) to override this segment or its speaker cluster.", lbl_s_d, self.txt_dialect)
         self.btn_dialect_cluster = QPushButton("Set Cluster")
         self.btn_dialect_cluster.setToolTip(
             "Apply this dialect code to ALL segments in the selected speaker cluster (undoable with Ctrl+Z)."
@@ -494,6 +520,8 @@ class ReviewTab(QWidget):
         self.btn_dialect_cluster.clicked.connect(self._set_cluster_dialect)
         self.btn_re_snr = QPushButton("Re-score SNR")
         self.btn_re_asr = QPushButton("Re-run ASR")
+        set_hint("Recompute Energy, WADA, and SQUIM SNR for this segment (useful after moving boundaries).", self.btn_re_snr)
+        set_hint("Re-run Model A, Model B, and Dialect ID on this segment (useful after moving or splitting).", self.btn_re_asr)
         self.btn_re_snr.clicked.connect(self._rescore_snr)
         self.btn_re_asr.clicked.connect(self._rerun_asr)
         for w in (self.txt_dialect, self.btn_dialect, self.btn_dialect_cluster, self.btn_re_snr, self.btn_re_asr):
@@ -504,12 +532,14 @@ class ReviewTab(QWidget):
         self.lbl_dialect_detail.setWordWrap(True)
         meta_lay.addWidget(self.lbl_dialect_detail, 4, 0, 1, 5)
 
-        meta_lay.addWidget(QLabel("Error / Edit Note:"), 5, 0)
+        lbl_s_note = QLabel("Error / Edit Note:")
+        meta_lay.addWidget(lbl_s_note, 5, 0)
         note_row = QHBoxLayout()
         self.txt_note = QLineEdit()
         self.txt_note.setPlaceholderText("Optional note / error reason for report...")
         self.btn_save_note = QPushButton("Save Note")
         self.btn_save_note.clicked.connect(self._save_note)
+        set_hint("Tag timestamped pipeline errors or override reasons (used to collect the >=5 concrete error examples for the report).", lbl_s_note, self.txt_note, self.btn_save_note)
         note_row.addWidget(self.txt_note, 1)
         note_row.addWidget(self.btn_save_note)
         meta_lay.addLayout(note_row, 5, 1, 1, 4)
