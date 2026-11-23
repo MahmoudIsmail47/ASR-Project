@@ -455,6 +455,14 @@ class SetupTab(QWidget):
             chip.setText(f"{key}: {'cached' if ok else 'not cached'}")
             set_prop(chip, "chip", "cached" if ok else "missing")
 
+        all_models_cached = bool(info["models"]) and all(info["models"].values())
+        if all_models_cached:
+            self.btn_prefetch_models.setText("All Models Cached (Verify)")
+            set_prop(self.btn_prefetch_models, "variant", "")
+        else:
+            self.btn_prefetch_models.setText("3. Pre-download All Models (~3.6 GB)")
+            set_prop(self.btn_prefetch_models, "variant", "primary")
+
         self.environment_changed.emit(info)
 
     def _render_dep_table(self, info: dict) -> None:

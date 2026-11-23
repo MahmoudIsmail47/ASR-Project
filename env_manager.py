@@ -25,8 +25,9 @@ PANNS_LABELS_URLS: List[str] = [
 ]
 PANNS_SED_CKPT_NAME = "Cnn14_DecisionLevelMax.pth"
 PANNS_SED_CKPT_URLS: List[str] = [
+    "https://zenodo.org/api/records/3987831/files/Cnn14_DecisionLevelMax_mAP=0.385.pth/content",
+    "https://huggingface.co/spaces/pauldarvin/wav_SED/resolve/main/panns_data/Cnn14_DecisionLevelMax.pth",
     "https://zenodo.org/records/3987831/files/Cnn14_DecisionLevelMax_mAP%3D0.385.pth?download=1",
-    "https://zenodo.org/record/3987831/files/Cnn14_DecisionLevelMax_mAP%3D0.385.pth?download=1",
 ]
 PANNS_SED_MIN_BYTES = 300_000_000
 
@@ -320,7 +321,13 @@ def _download_file_urllib(
         try:
             if log_cb:
                 log_cb(f"  Downloading {dst.name} from {url} ...")
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            req = urllib.request.Request(
+                url,
+                headers={
+                    "User-Agent": "ASRCorpusStudio/1.0 (https://github.com/qiuqiangkong/panns_inference; academic speech corpus tool)",
+                    "Accept": "*/*",
+                },
+            )
             downloaded = 0
             last_log_mb = 0
             with urllib.request.urlopen(req, timeout=60) as resp, open(part, "wb") as out:
@@ -353,12 +360,16 @@ def _download_file_urllib(
             return dst
         except Exception as exc:
             last_exc = exc
+            if log_cb:
+                log_cb(f"  Mirror failed ({exc}), trying next source...")
             if part.exists():
                 try:
                     part.unlink()
                 except OSError:
                     pass
-    raise RuntimeError(f"Failed to download {dst.name}: {last_exc}") from last_exc
+    raise RuntimeError(
+        f"Failed to download {dst.name} ({last_exc}). You can also place it manually at {dst}."
+    ) from last_exc
 
 
 def ensure_panns_assets(
@@ -816,23 +827,47 @@ def check_environment(
 def build_model_prefetch_script() -> str:
     """Return Python snippet executed in .venv to pre-download all pipeline checkpoints."""
     return (
-        "import env_manager\n"
+        "import sys, env_manager\n"
+        "failed = []\n"
         "print('1/5 Downloading PANNs AudioSet CSV & SoundEventDetection checkpoint (~327 MB)...', flush=True)\n"
-        "panns_ckpt = env_manager.ensure_panns_assets(log_cb=lambda m: print(m, flush=True))\n"
-        "from panns_inference import SoundEventDetection\n"
-        "SoundEventDetection(checkpoint_path=str(panns_ckpt), device='cpu')\n"
+        "try:\n"
+        "    panns_ckpt = env_manager.ensure_panns_assets(log_cb=lambda m: print(m, flush=True))\n"
+        "    from panns_inference import SoundEventDetection\n"
+        "    SoundEventDetection(checkpoint_path=str(panns_ckpt), device='cpu')\n"
+        "except Exception as exc:\n"
+        "    failed.append(f'panns: {exc}')\n"
+        "    print(f'[ERROR] PANNs download failed: {exc}', flush=True)\n"
         "print('2/5 Downloading Silero VAD...', flush=True)\n"
-        "from silero_vad import load_silero_vad\n"
-        "load_silero_vad()\n"
+        "try:\n"
+        "    from silero_vad import load_silero_vad\n"
+        "    load_silero_vad()\n"
+        "except Exception as exc:\n"
+        "    failed.append(f'silero_vad: {exc}')\n"
+        "    print(f'[ERROR] Silero VAD download failed: {exc}', flush=True)\n"
         "print('3/5 Downloading torchaudio SQUIM_OBJECTIVE...', flush=True)\n"
-        "from torchaudio.pipelines import SQUIM_OBJECTIVE\n"
-        "SQUIM_OBJECTIVE.get_model()\n"
+        "try:\n"
+        "    from torchaudio.pipelines import SQUIM_OBJECTIVE\n"
+        "    SQUIM_OBJECTIVE.get_model()\n"
+        "except Exception as exc:\n"
+        "    failed.append(f'squim: {exc}')\n"
+        "    print(f'[ERROR] SQUIM download failed: {exc}', flush=True)\n"
         "print('4/5 Downloading ASR checkpoints (Cohere INT4 + Audar Flash)...', flush=True)\n"
-        "from huggingface_hub import snapshot_download\n"
-        "snapshot_download('NAMAA-Space/cohere-transcribe-arabic-07-2026-int4')\n"
-        "snapshot_download('audarai/Audar-ASR-V1-Flash')\n"
+        "try:\n"
+        "    from huggingface_hub import snapshot_download\n"
+        "    snapshot_download('NAMAA-Space/cohere-transcribe-arabic-07-2026-int4')\n"
+        "    snapshot_download('audarai/Audar-ASR-V1-Flash')\n"
+        "except Exception as exc:\n"
+        "    failed.append(f'asr: {exc}')\n"
+        "    print(f'[ERROR] ASR download failed: {exc}', flush=True)\n"
         "print('5/5 Downloading NADI-26 ADI-20 dialect tagger...', flush=True)\n"
-        "from dialect import Adi20DialectTagger\n"
-        "Adi20DialectTagger(device='cpu').unload()\n"
+        "try:\n"
+        "    from dialect import Adi20DialectTagger\n"
+        "    Adi20DialectTagger(device='cpu').unload()\n"
+        "except Exception as exc:\n"
+        "    failed.append(f'dialect: {exc}')\n"
+        "    print(f'[ERROR] Dialect tagger download failed: {exc}', flush=True)\n"
+        "if failed:\n"
+        "    print('FAILED MODELS: ' + '; '.join(failed), flush=True)\n"
+        "    sys.exit(1)\n"
         "print('ALL MODELS CACHED SUCCESSFULLY', flush=True)\n"
     )
