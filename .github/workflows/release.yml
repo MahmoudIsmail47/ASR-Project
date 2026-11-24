@@ -1,0 +1,70 @@
+name: Build & Publish Windows Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag name to create or update"
+        required: true
+        default: "v1.1"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install GUI & PyInstaller dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-gui.txt "pyinstaller>=6.0"
+
+      - name: Build Windows bundle
+        shell: pwsh
+        run: |
+          python build_release.py
+          if (-not (Test-Path "dist/ASRCorpusStudio/ASRCorpusStudio.exe")) {
+            Write-Error "Missing dist/ASRCorpusStudio/ASRCorpusStudio.exe after build_release.py"
+            exit 1
+          }
+
+      - name: Package dist.zip
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "dist\ASRCorpusStudio" -DestinationPath "dist.zip" -Force
+          $bytes = (Get-Item "dist.zip").Length
+          Write-Host ("dist.zip size: {0:N2} MiB ({1} bytes)" -f ($bytes / 1MB), $bytes)
+
+      - name: Create or update GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          Write-Host "Publishing dist.zip for release tag: $tag"
+          $prevErr = $ErrorActionPreference
+          $ErrorActionPreference = "Continue"
+          gh release view $tag *> $null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevErr
+          if ($exists) {
+            gh release upload $tag dist.zip --clobber
+          } else {
+            gh release create $tag dist.zip --title "Arabic Speech Corpus Studio $tag" --generate-notes
+          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
