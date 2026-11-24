@@ -65,6 +65,12 @@ CORPUS_COLS = [
     "dialect", "dialect_conf", "dialect_top2", "dialect_raw", "dialect_raw_conf",
     "dialect_cluster", "edited_by", "edit_notes",
 ]
+SUBMISSION_COLS = [
+    "start", "end", "label", "snr", "quality",
+    "model_A_transcript", "model_B_transcript", "final_transcript",
+    "status", "review_status", "automatic_status",
+    "segment_id", "audio_file", "changed_by", "changed_at", "change_log",
+]
 
 
 def _parse_opt_float(val) -> Optional[float]:
@@ -679,6 +685,30 @@ def rename_video_project(video_dir: Path, new_name: str) -> Path:
             if not new_final.exists():
                 old_final.rename(new_final)
 
+        old_sub = new_dir / f"{old_id}_submission.csv"
+        if old_sub.is_file():
+            with open(old_sub, newline="", encoding="utf-8-sig") as f:
+                sreader = csv.DictReader(f)
+                scols = list(sreader.fieldnames or [])
+                srows = list(sreader)
+            if scols:
+                old_seg_dir_prefix = f"data/{old_id}/audio_segments/"
+                new_seg_dir_prefix = f"data/{clean_name}/audio_segments/"
+                for sr in srows:
+                    if sr.get("segment_id"):
+                        sr["segment_id"] = _retarget_id(str(sr["segment_id"]))
+                    af = str(sr.get("audio_file") or "")
+                    if af:
+                        if af.startswith(old_seg_dir_prefix):
+                            af = new_seg_dir_prefix + _retarget_file(af[len(old_seg_dir_prefix):])
+                        elif af.startswith(f"data/{old_id}/"):
+                            af = f"data/{clean_name}/" + af[len(f"data/{old_id}/"):]
+                        sr["audio_file"] = af
+                _write_csv_dicts(old_sub, srows, scols, encoding="utf-8-sig")
+            new_sub = new_dir / f"{clean_name}_submission.csv"
+            if not new_sub.exists():
+                old_sub.rename(new_sub)
+
         cache_path = new_dir / "audio_asr_cache.json"
         if cache_path.is_file():
             try:
@@ -798,12 +828,28 @@ def _read_csv_dicts(path: Path) -> List[dict]:
         return list(csv.DictReader(f))
 
 
-def _write_csv_dicts(path: Path, rows: List[dict], cols: List[str]) -> None:
-    with open(path, "w", newline="", encoding="utf-8") as f:
+def _write_csv_dicts(path: Path, rows: List[dict], cols: List[str], encoding: str = "utf-8") -> None:
+    with open(path, "w", newline="", encoding=encoding) as f:
         writer = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore")
         writer.writeheader()
         for r in rows:
             writer.writerow({c: r.get(c, "") for c in cols})
+
+
+def _map_submission_status(raw_status: str) -> str:
+    st = str(raw_status or "").strip().lower()
+    if st == "needs_review":
+        return "human_choice"
+    if st in ("accepted", "difficult", "no_asr"):
+        return st
+    return "pending"
+
+
+def _map_review_status(raw_status: str) -> str:
+    st = str(raw_status or "").strip().lower()
+    if st in ("accepted", "difficult", "no_asr"):
+        return st
+    return "pending"
 
 
 def item_has_asr(item: dict) -> bool:
@@ -1739,11 +1785,148 @@ class CorpusProject:
         dst.write_text(content, encoding="utf-8")
         return {"path": str(dst), "segment_count": len(lines), "char_count": len(content)}
 
+    def export_submission_csv(self, out_csv: Optional[Path] = None) -> dict:
+        """Export a 16-column UTF-8 BOM submission CSV alongside _corpus_final.csv."""
+        dst = Path(out_csv) if out_csv else (self.video_dir / f"{self.video_id}_submission.csv")
+        asr_orig_map = {r["seg_id"]: r for r in _read_csv_dicts(self.asr_csv) if r.get("seg_id")}
+
+        seg_events_by_id: Dict[str, List[dict]] = {}
+        for ev in self.read_audit_log():
+            if ev.get("target_type") != "segment":
+                continue
+            tid = str(ev.get("target_id") or "")
+            if not tid:
+                continue
+            if ev.get("action") == "move" and isinstance(ev.get("new"), (list, tuple)) and len(ev["new"]) >= 3:
+                prior = seg_events_by_id.pop(tid, [])
+                prior.append(ev)
+                new_id = str(ev["new"][2])
+                seg_events_by_id.setdefault(new_id, []).extend(prior)
+            else:
+                seg_events_by_id.setdefault(tid, []).append(ev)
+
+        seg_items = sorted(
+            [it for it in self.items if it.get("source") == "segment"],
+            key=lambda x: (_to_float(x.get("start")), _to_float(x.get("end"))),
+        )
+        core_keys = (
+            "status", "review_status", "final_transcript",
+            "label", "quality", "snr", "audio_file", "start", "end",
+        )
+        rows: List[dict] = []
+        for it in seg_items:
+            sid = str(it.get("item_id") or "")
+            start_v = round(_to_float(it.get("start")), 3)
+            end_v = round(_to_float(it.get("end")), 3)
+            snr_opt = _parse_opt_float(it.get("snr_combined_db"))
+            snr_v = round(snr_opt, 2) if snr_opt is not None else ""
+            quality_v = str(it.get("snr_label") or "").strip()
+            fname = str(it.get("file") or "").strip()
+            audio_file = f"data/{self.video_id}/audio_segments/{fname}" if fname else ""
+
+            raw_cur_status = str(it.get("status") or "").strip()
+            status_v = _map_submission_status(raw_cur_status)
+            review_status_v = _map_review_status(raw_cur_status)
+
+            seg_events = seg_events_by_id.get(sid, [])
+            orig_asr = asr_orig_map.get(sid, {})
+            if orig_asr.get("status"):
+                auto_status = _map_submission_status(orig_asr["status"])
+            else:
+                auto_status = ""
+                for ev in seg_events:
+                    if ev.get("field") == "final_transcript" and isinstance(ev.get("old"), dict) and ev["old"].get("status"):
+                        auto_status = _map_submission_status(ev["old"]["status"])
+                        break
+                if not auto_status:
+                    tsrc = str(it.get("transcript_source") or "")
+                    if tsrc == "agree":
+                        auto_status = "accepted"
+                    elif tsrc.startswith("human_"):
+                        auto_status = "human_choice"
+                    else:
+                        auto_status = status_v
+
+            rolling_snap = {
+                "status": status_v,
+                "review_status": review_status_v,
+                "final_transcript": str(it.get("final_transcript") or ""),
+                "label": str(it.get("label") or ""),
+                "quality": quality_v,
+                "snr": snr_v,
+                "audio_file": audio_file,
+                "start": start_v,
+                "end": end_v,
+            }
+            rev_logs: List[dict] = []
+            for ev in reversed(seg_events):
+                after = dict(rolling_snap)
+                before = dict(rolling_snap)
+                field = str(ev.get("field") or "")
+                old_v = ev.get("old")
+                if field == "final_transcript" and isinstance(old_v, dict):
+                    old_st = str(old_v.get("status") or "")
+                    before["status"] = _map_submission_status(old_st)
+                    before["review_status"] = _map_review_status(old_st)
+                    before["final_transcript"] = str(old_v.get("text") or "")
+                elif field == "label":
+                    before["label"] = str(old_v or "")
+                elif field == "snr_label":
+                    before["quality"] = str(old_v or "")
+                elif field == "bounds" and isinstance(old_v, (list, tuple)) and len(old_v) >= 2:
+                    before["start"] = round(_to_float(old_v[0]), 3)
+                    before["end"] = round(_to_float(old_v[1]), 3)
+                elif field:
+                    before[field] = old_v
+                    after[field] = ev.get("new")
+                rev_logs.append(
+                    {
+                        "changed_at": str(ev.get("ts") or ""),
+                        "changed_by": str(ev.get("annotator") or ""),
+                        "before": before,
+                        "after": after,
+                    }
+                )
+                rolling_snap = {k: before[k] for k in core_keys}
+
+            change_log_list = list(reversed(rev_logs))
+            changed_by = (
+                str(seg_events[-1].get("annotator") or it.get("edited_by") or "")
+                if seg_events
+                else str(it.get("edited_by") or "")
+            )
+            changed_at = str(seg_events[-1].get("ts") or "") if seg_events else ""
+
+            rows.append(
+                {
+                    "start": start_v,
+                    "end": end_v,
+                    "label": str(it.get("label") or ""),
+                    "snr": snr_v,
+                    "quality": quality_v,
+                    "model_A_transcript": str(it.get("asr_a") or ""),
+                    "model_B_transcript": str(it.get("asr_b") or ""),
+                    "final_transcript": str(it.get("final_transcript") or ""),
+                    "status": status_v,
+                    "review_status": review_status_v,
+                    "automatic_status": auto_status,
+                    "segment_id": sid,
+                    "audio_file": audio_file,
+                    "changed_by": changed_by,
+                    "changed_at": changed_at,
+                    "change_log": json.dumps(change_log_list, ensure_ascii=False),
+                }
+            )
+
+        _write_csv_dicts(dst, rows, SUBMISSION_COLS, encoding="utf-8-sig")
+        return {"path": str(dst), "row_count": len(rows)}
+
     def export_final_deliverables(self, out_csv: Optional[Path] = None) -> dict:
-        """Save state, write Step 7 final CSV, per-segment .txt files, and combined transcript .txt files."""
+        """Save state, write Step 7 final CSV, 16-col submission CSV, per-segment .txt files, and combined transcript .txt files."""
         self.save()
         csv_path = Path(out_csv) if out_csv else (self.video_dir / f"{self.video_id}_corpus_final.csv")
         _write_csv_dicts(csv_path, self.items, CORPUS_COLS)
+        sub_res = self.export_submission_csv()
 
         self.seg_dir.mkdir(parents=True, exist_ok=True)
         txt_written = 0
@@ -1758,6 +1941,8 @@ class CorpusProject:
 
         return {
             "csv_path": str(csv_path),
+            "submission_csv_path": sub_res["path"],
+            "submission_row_count": sub_res["row_count"],
             "txt_count": txt_written,
             "combined_transcript_path": plain_res["path"],
             "timestamped_transcript_path": ts_res["path"],

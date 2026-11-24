@@ -80,6 +80,7 @@ Each processed video writes to `data/<VIDEO_ID>/`:
 - `audio_asr.csv` — Step 6a/6b transcripts & dialect tags (`asr_a`, `asr_b`, normalized forms, `wer`, `cer`, `word_diff`, `final_transcript`, `status`, `transcript_source`, `asr_model_a`, `asr_model_b`, `dialect`, `dialect_conf`, `dialect_top2`, `dialect_raw`, `dialect_raw_conf`, `dialect_cluster`).
 - `audio_asr_cache.json` / `audio_dialect_cache.json` — Per-`seg_id` resumable inference caches.
 - `corpus.csv` / `<VIDEO_ID>_corpus_final.csv` — Unified Step 7/8 corpus CSV combining reviewed `speech`/`mixed` segments and `music` regions.
+- `<VIDEO_ID>_submission.csv` — 16-column Excel-safe (`utf-8-sig`) submission CSV exported alongside `<VIDEO_ID>_corpus_final.csv`, containing `snr`, `quality`, `model_A_transcript`, `model_B_transcript`, `final_transcript`, `status`, `review_status`, `automatic_status`, `segment_id`, relative `audio_file`, `changed_by`, `changed_at`, and inline JSON `change_log`.
 - `<VIDEO_ID>_transcript.txt` & `<VIDEO_ID>_transcript_timestamped.txt` — Combined full-video transcripts exported sequentially in a single UTF-8 file.
 - `data/corpus_summary_table.csv` — Step 7 multi-video summary table across all processed videos (exportable from the Summary dialog).
 - `audit_log.jsonl` & `session_stats.json` — Append-only human override history (`who`, `when`, `old`, `new`) and review timer minutes for the IEEE report.
