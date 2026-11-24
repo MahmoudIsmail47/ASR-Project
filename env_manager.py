@@ -109,15 +109,186 @@ def venv_python(venv_dir: Optional[Path] = None) -> Path:
     return vd / "bin" / "python"
 
 
+def _is_windows_store_stub(exe_path: str) -> bool:
+    """Return True for Microsoft Store's dummy WindowsApps python.exe/python3.exe aliases."""
+    norm = str(exe_path or "").strip().replace("\\", "/").lower()
+    if not norm:
+        return False
+    base = norm.rsplit("/", 1)[-1]
+    return "microsoft/windowsapps/" in norm and base.startswith("python")
+
+
+def _probe_python_executable(cmd: List[str], frozen_exe: str) -> Optional[str]:
+    """Verify cmd executes Python 3 with stdlib venv and is neither the frozen exe nor a Windows Store stub."""
+    if not cmd or _is_windows_store_stub(cmd[0]):
+        return None
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    try:
+        res = subprocess.run(
+            [*cmd, "-c", "import sys, venv; print(sys.executable)"],
+            capture_output=True,
+            text=True,
+            timeout=8,
+            creationflags=creationflags,
+        )
+        if res.returncode != 0 or not res.stdout:
+            return None
+        lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+        if not lines:
+            return None
+        resolved = lines[-1]
+        if _is_windows_store_stub(resolved):
+            return None
+        resolved_p = Path(resolved)
+        if not resolved_p.is_file():
+            return None
+        if str(resolved_p.resolve()) == frozen_exe:
+            return None
+        return str(resolved_p)
+    except Exception:
+        return None
+
+
+def _iter_windows_python_candidates() -> List[Path]:
+    """Enumerate Windows Python executables from Registry (PEP 514) and standard install locations."""
+    candidates: List[Path] = []
+    seen = set()
+
+    def _add(p: Optional[Path]) -> None:
+        if p is None:
+            return
+        try:
+            key = str(p).lower()
+        except Exception:
+            return
+        if key not in seen and p.is_file():
+            seen.add(key)
+            candidates.append(p)
+
+    if os.name != "nt":
+        return candidates
+
+    # 1) Windows Registry (PEP 514): HKCU & HKLM PythonCore
+    try:
+        import winreg  # type: ignore
+
+        reg_paths = []
+        for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+            for base_sub in (r"SOFTWARE\Python\PythonCore", r"SOFTWARE\WOW6432Node\Python\PythonCore"):
+                try:
+                    with winreg.OpenKey(hive, base_sub) as core_key:
+                        idx = 0
+                        while True:
+                            try:
+                                ver_tag = winreg.EnumKey(core_key, idx)
+                                idx += 1
+                            except OSError:
+                                break
+                            try:
+                                with winreg.OpenKey(core_key, f"{ver_tag}\\InstallPath") as ip_key:
+                                    exe_val = None
+                                    try:
+                                        exe_val, _ = winreg.QueryValueEx(ip_key, "ExecutablePath")
+                                    except OSError:
+                                        pass
+                                    if not exe_val:
+                                        inst_dir, _ = winreg.QueryValueEx(ip_key, "")
+                                        if inst_dir:
+                                            exe_val = str(Path(inst_dir) / "python.exe")
+                                    if exe_val:
+                                        ver_nums = tuple(int(x) for x in re.findall(r"\d+", ver_tag)[:2])
+                                        pref_order = {(3, 12): 0, (3, 11): 1, (3, 10): 2, (3, 13): 3}.get(ver_nums, 10)
+                                        reg_paths.append((pref_order, [-n for n in ver_nums], Path(exe_val)))
+                            except OSError:
+                                pass
+                except OSError:
+                    pass
+        for _, _, p in sorted(reg_paths, key=lambda item: (item[0], item[1], str(item[2]))):
+            _add(p)
+    except Exception:
+        pass
+
+    # 2) Standard Python / Conda / Scoop install folders
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    prog_files = os.environ.get("ProgramFiles", r"C:\Program Files")
+    user_prof = os.environ.get("USERPROFILE", "")
+    pref_dirs = ["Python312", "Python311", "Python310", "Python313", "Python39"]
+    roots = [
+        Path(local_app) / "Programs" / "Python" if local_app else None,
+        Path(r"C:\Python312").parent,
+        Path(prog_files),
+    ]
+    for root in roots:
+        if root is None or not root.is_dir():
+            continue
+        for pd in pref_dirs:
+            _add(root / pd / "python.exe")
+        try:
+            for d in sorted(root.glob("Python3*"), reverse=True):
+                _add(d / "python.exe")
+        except OSError:
+            pass
+
+    extra = [
+        Path(user_prof) / "miniconda3" / "python.exe" if user_prof else None,
+        Path(user_prof) / "anaconda3" / "python.exe" if user_prof else None,
+        Path(local_app) / "miniconda3" / "python.exe" if local_app else None,
+        Path(local_app) / "anaconda3" / "python.exe" if local_app else None,
+        Path(r"C:\ProgramData\miniconda3\python.exe"),
+        Path(r"C:\ProgramData\anaconda3\python.exe"),
+        Path(user_prof) / "scoop" / "apps" / "python" / "current" / "python.exe" if user_prof else None,
+    ]
+    for ep in extra:
+        _add(ep)
+    return candidates
+
+
 def find_base_python() -> Optional[str]:
-    """Find a system Python executable suitable for creating .venv."""
+    """Find a real system Python 3 + venv interpreter, skipping frozen exes and Windows Store stubs."""
     if not getattr(sys, "frozen", False):
         return sys.executable
     frozen_exe = str(Path(sys.executable).resolve())
-    for cand in ("python3", "python", "py"):
-        found = shutil.which(cand)
-        if found and str(Path(found).resolve()) != frozen_exe:
-            return found
+
+    # 1) On Windows, check the PEP 397 py.exe launcher first across preferred versions
+    if os.name == "nt":
+        py_launcher = shutil.which("py")
+        if not py_launcher and Path(r"C:\Windows\py.exe").is_file():
+            py_launcher = r"C:\Windows\py.exe"
+        if py_launcher:
+            for flag in ("-3.12", "-3.11", "-3.10", "-3"):
+                resolved = _probe_python_executable([py_launcher, flag], frozen_exe)
+                if resolved:
+                    return resolved
+
+    # 2) Walk EVERY PATH directory (not just first shutil.which hit, which may be WindowsApps stub)
+    exe_names = ("python.exe", "python3.exe") if os.name == "nt" else ("python3", "python")
+    checked = set()
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        entry = entry.strip().strip('"')
+        if not entry:
+            continue
+        dpath = Path(entry)
+        if not dpath.is_dir():
+            continue
+        for name in exe_names:
+            cand = dpath / name
+            if not cand.is_file() or _is_windows_store_stub(str(cand)):
+                continue
+            key = str(cand).lower() if os.name == "nt" else str(cand)
+            if key in checked:
+                continue
+            checked.add(key)
+            resolved = _probe_python_executable([str(cand)], frozen_exe)
+            if resolved:
+                return resolved
+
+    # 3) On Windows, check Registry (PEP 514) and standard installer directories
+    if os.name == "nt":
+        for cand in _iter_windows_python_candidates():
+            resolved = _probe_python_executable([str(cand)], frozen_exe)
+            if resolved:
+                return resolved
+
     return None
 
 

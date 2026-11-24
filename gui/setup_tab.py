@@ -589,7 +589,14 @@ class SetupTab(QWidget):
     def _create_venv(self) -> None:
         base_py = env_manager.find_base_python()
         if not base_py:
-            QMessageBox.critical(self, "Missing Python", "No system Python 3 found to create .venv.")
+            QMessageBox.critical(
+                self,
+                "Missing Python",
+                "No working system Python 3 (with venv) was found.\n\n"
+                "Please install Python 3.10–3.12 from python.org (check 'Add Python to PATH'), "
+                "or disable the empty Microsoft Store python.exe/python3.exe aliases under "
+                "Windows Settings > Apps > Advanced app settings > App execution aliases.",
+            )
             return
         vd = env_manager.get_venv_dir()
         py = env_manager.venv_python(vd)
@@ -657,7 +664,14 @@ class SetupTab(QWidget):
         if not py.is_file():
             base_py = env_manager.find_base_python()
             if not base_py:
-                QMessageBox.critical(self, "Missing Python", "No system Python 3 found to create .venv.")
+                QMessageBox.critical(
+                    self,
+                    "Missing Python",
+                    "No working system Python 3 (with venv) was found.\n\n"
+                    "Please install Python 3.10–3.12 from python.org (check 'Add Python to PATH'), "
+                    "or disable the empty Microsoft Store python.exe/python3.exe aliases under "
+                    "Windows Settings > Apps > Advanced app settings > App execution aliases.",
+                )
                 return
             venv_cmd = [base_py, "-m", "venv"]
             if self.chk_sys_pkgs.isChecked():
