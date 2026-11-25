@@ -341,6 +341,13 @@ class ReviewTab(QWidget):
         set_hint("Filter items by acoustic region type (speech, mixed, or music).", lbl_lb_f, self.cmb_label_flt)
         flt.addWidget(self.cmb_label_flt)
 
+        lbl_snr_f = QLabel("SNR:")
+        flt.addWidget(lbl_snr_f)
+        self.cmb_snr_flt = QComboBox()
+        self.cmb_snr_flt.addItems(["All", "noisy", "clean"])
+        set_hint("Filter segments by Step 5 SNR quality label (noisy or clean).", lbl_snr_f, self.cmb_snr_flt)
+        flt.addWidget(self.cmb_snr_flt)
+
         self.chk_forced = QCheckBox("Forced Cuts Only")
         self.chk_snr_dis = QCheckBox("SNR Disagreements")
         set_hint("Show only segments where Step 4 had to cut without a clear pause (check start/end audio!).", self.chk_forced)
@@ -355,7 +362,7 @@ class ReviewTab(QWidget):
         flt.addWidget(self.chk_snr_dis)
         flt.addWidget(self.txt_search, 1)
 
-        for w in (self.cmb_status, self.cmb_label_flt):
+        for w in (self.cmb_status, self.cmb_label_flt, self.cmb_snr_flt):
             w.currentTextChanged.connect(self.refresh_table)
         self.chk_forced.toggled.connect(self.refresh_table)
         self.chk_snr_dis.toggled.connect(self.refresh_table)
@@ -692,7 +699,8 @@ class ReviewTab(QWidget):
         self._current_id = None
         if project is None:
             self.table.setRowCount(0)
-            self.txt_seg_id.clear()
+            self._filtered_items = []
+            self._clear_inspector()
             self.lbl_progress.setText("No video loaded.")
             return
         max_dur = max(60.0, project.duration_sec)
@@ -709,31 +717,42 @@ class ReviewTab(QWidget):
         if self._current_id and not self.project.find_item(self._current_id):
             self._current_id = None
         self.refresh_table()
-        if self._current_id and self.project.find_item(self._current_id):
-            self._load_item(self._current_id)
-        elif not self._filtered_items:
-            self._diff_chunks = []
-            self._diff_choices = {}
-            self.lbl_diff_status.clear()
-            self.txt_seg_id.clear()
-            self.txt_final.clear()
-            self.view_a.clear()
-            self.view_b.clear()
+
+    def _clear_inspector(self) -> None:
+        """Reset the right-hand inspector when no filtered segment is active."""
+        self._stop_playback()
+        self._current_id = None
+        self._diff_chunks = []
+        self._diff_choices = {}
+        self.txt_seg_id.clear()
+        self.txt_dialect.clear()
+        self.txt_note.clear()
+        self.lbl_dialect_detail.setText("Dialect details: -")
+        self.lbl_snr_detail.setText("SNR: -")
+        self.lbl_metrics.setText("No segment selected (current filter is empty).")
+        self.lbl_diff_status.clear()
+        self.txt_final.clear()
+        self.view_a.clear()
+        self.view_b.clear()
 
     def refresh_table(self) -> None:
         if not self.project:
             return
         st_flt = self.cmb_status.currentText()
         lb_flt = self.cmb_label_flt.currentText()
+        snr_flt = self.cmb_snr_flt.currentText()
         forced_only = self.chk_forced.isChecked()
         dis_only = self.chk_snr_dis.isChecked()
         q = self.txt_search.text().strip().lower()
+        prev_row = next((i for i, it in enumerate(self._filtered_items) if it["item_id"] == self._current_id), -1)
 
         filtered = []
         for it in self.project.items:
             if st_flt != "All" and it["status"] != st_flt:
                 continue
             if lb_flt != "All" and it["label"] != lb_flt:
+                continue
+            if snr_flt != "All" and str(it.get("snr_label") or "").strip().lower() != snr_flt:
                 continue
             if forced_only and not it["needs_check"]:
                 continue
@@ -800,13 +819,20 @@ class ReviewTab(QWidget):
                 self.table.setItem(i, col_i, cell)
 
         if sel_row >= 0:
-            self.table.selectRow(sel_row)
+            target_row = sel_row
         elif filtered:
-            self.table.selectRow(0)
+            target_row = min(max(0, prev_row), len(filtered) - 1)
+        else:
+            target_row = -1
+
+        if target_row >= 0:
+            self.table.selectRow(target_row)
         self.table.blockSignals(False)
 
-        if filtered and sel_row < 0:
-            self._load_item(filtered[0]["item_id"])
+        if target_row >= 0:
+            self._load_item(filtered[target_row]["item_id"])
+        else:
+            self._clear_inspector()
         stats = self.project.compute_summary_stats()
         d_part = (
             f"  |  Dialects ({stats['distinct_dialects']}): {stats['dialect_breakdown']}"
@@ -1118,10 +1144,7 @@ class ReviewTab(QWidget):
         except Exception as exc:
             QMessageBox.warning(self, "Set Cluster Dialect", str(exc))
             return
-        cur_id = self._current_id
         self.refresh_table()
-        if self.project.find_item(cur_id):
-            self._load_item(cur_id)
         self.project_modified.emit()
         QMessageBox.information(
             self,
@@ -1141,10 +1164,7 @@ class ReviewTab(QWidget):
             return
         custom = self.txt_final.toPlainText() if mode == "edit" else ""
         self.project.choose_transcript(self._current_id, mode, custom_text=custom)
-        cur_id = self._current_id
         self.refresh_table()
-        if self.project.find_item(cur_id):
-            self._load_item(cur_id)
         self.project_modified.emit()
 
     def _rescore_snr(self) -> None:

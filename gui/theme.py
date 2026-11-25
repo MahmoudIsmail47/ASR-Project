@@ -1,7 +1,16 @@
 # gui/theme.py -- Dark card theme matching gui_preview.html for the PySide6 Desktop App
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, QObject, Qt
 from PySide6.QtGui import QColor, QPalette
-from PySide6.QtWidgets import QCheckBox, QComboBox, QPushButton, QRadioButton, QTabBar
+from PySide6.QtWidgets import (
+    QAbstractScrollArea,
+    QAbstractSpinBox,
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QPushButton,
+    QRadioButton,
+    QTabBar,
+)
 
 COLORS = {
     "bg": "#0B1120",
@@ -508,6 +517,21 @@ def apply_pointer_cursors(root) -> None:
             w.setCursor(Qt.PointingHandCursor)
 
 
+class _NoWheelOnInputsFilter(QObject):
+    """Prevent mouse-wheel scrolling from mutating ComboBox/SpinBox values and forward to enclosing scroll area."""
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Wheel and isinstance(obj, (QComboBox, QAbstractSpinBox)):
+            event.ignore()
+            parent = obj.parentWidget()
+            while parent is not None and not isinstance(parent, QAbstractScrollArea):
+                parent = parent.parentWidget()
+            if parent is not None:
+                QApplication.sendEvent(parent, event)
+            return True
+        return super().eventFilter(obj, event)
+
+
 def apply_theme(app) -> None:
     """Apply Fusion style, dark QPalette base, and modern slate card QSS."""
     app.setStyle("Fusion")
@@ -525,3 +549,7 @@ def apply_theme(app) -> None:
     pal.setColor(QPalette.HighlightedText, QColor("#FFFFFF"))
     app.setPalette(pal)
     app.setStyleSheet(APP_QSS)
+    if getattr(app, "_no_wheel_filter", None) is None:
+        flt = _NoWheelOnInputsFilter(app)
+        app.installEventFilter(flt)
+        app._no_wheel_filter = flt

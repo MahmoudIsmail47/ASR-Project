@@ -66,6 +66,20 @@ ASR_COLS = [
 _AR_DIACRITICS_RE = re.compile(r"[\u0610-\u061A\u064B-\u065F\u0670\u06D6-\u06ED\u0640]")
 _ALEF_VARIANTS_RE = re.compile(r"[أإآٱ]")
 _WS_RE = re.compile(r"\s+")
+_SPECIAL_TOKEN_RE = re.compile(r"<\|[^|>]+\|>")
+
+
+def _clean_asr_text(text) -> str:
+    """Strip Qwen/Whisper special tokens (e.g. <|im_end|>) and prompt prefixes from ASR output."""
+    if text is None or (isinstance(text, float) and math.isnan(text)):
+        return ""
+    s = str(text).strip()
+    if not s:
+        return ""
+    if "<asr_text>" in s:
+        s = s.split("<asr_text>")[-1]
+    s = _SPECIAL_TOKEN_RE.sub(" ", s)
+    return _WS_RE.sub(" ", s).strip()
 
 
 def default_device() -> str:
@@ -94,10 +108,8 @@ def _make_bnb_4bit_config(dtype):
 
 
 def normalize_arabic(text) -> str:
-    """Normalize Arabic text for fair ASR comparison per PDF Steps 6 rules 1-4."""
-    if text is None or (isinstance(text, float) and math.isnan(text)):
-        return ""
-    s = str(text).strip()
+    """Normalize Arabic (and Latin casing) for fair ASR comparison per PDF Steps 6 rules 1-4."""
+    s = _clean_asr_text(text)
     if not s:
         return ""
 
@@ -109,7 +121,8 @@ def normalize_arabic(text) -> str:
     s = s.replace("ة", "ه")
     # 4. Convert Alef Maqsura -> Yaa
     s = s.replace("ى", "ي")
-    # 5. Strip punctuation into spaces (never gluing words together) & collapse whitespace
+    # 5. Lowercase Latin terms, strip punctuation into spaces & collapse whitespace
+    s = s.lower()
     s = "".join(" " if unicodedata.category(ch).startswith("P") else ch for ch in s)
     return _WS_RE.sub(" ", s).strip()
 
@@ -171,8 +184,8 @@ def _compute_error_metrics(norm_a: str, norm_b: str) -> Tuple[float, float, int]
 
 def compare_transcripts(asr_a: str, asr_b: str, p: dict = P) -> dict:
     """Apply Arabic normalization + jiwer WER/CER + 3-way agreement rules."""
-    raw_a = "" if asr_a is None or (isinstance(asr_a, float) and math.isnan(asr_a)) else str(asr_a).strip()
-    raw_b = "" if asr_b is None or (isinstance(asr_b, float) and math.isnan(asr_b)) else str(asr_b).strip()
+    raw_a = _clean_asr_text(asr_a)
+    raw_b = _clean_asr_text(asr_b)
     norm_a = normalize_arabic(raw_a)
     norm_b = normalize_arabic(raw_b)
 
@@ -864,31 +877,33 @@ class QwenAsrBackend(BaseASRBackend):
                 else:
                     gen_ids = outputs
                 decoded = None
-                try:
-                    cand = self.processor.batch_decode(gen_ids, return_format="transcription_only")
-                    cand_txt = cand[0] if isinstance(cand, (list, tuple)) and cand else ("" if isinstance(cand, (list, tuple)) else cand)
-                    if str(cand_txt).strip():
-                        decoded = cand
-                except (TypeError, ValueError):
-                    decoded = None
+                for dec_kw in (
+                    {"return_format": "transcription_only", "skip_special_tokens": True},
+                    {"return_format": "transcription_only"},
+                ):
+                    try:
+                        cand = self.processor.batch_decode(gen_ids, **dec_kw)
+                        cand_txt = cand[0] if isinstance(cand, (list, tuple)) and cand else ("" if isinstance(cand, (list, tuple)) else cand)
+                        if _clean_asr_text(cand_txt):
+                            decoded = cand
+                            break
+                    except (TypeError, ValueError):
+                        decoded = None
                 if decoded is None:
                     decoded = self.processor.batch_decode(gen_ids, skip_special_tokens=True)
                 txt = decoded[0] if isinstance(decoded, (list, tuple)) and decoded else ("" if isinstance(decoded, (list, tuple)) else decoded)
-                txt_str = str(txt).strip()
-                if "<asr_text>" in txt_str:
-                    txt_str = txt_str.split("<asr_text>")[-1].strip()
-                out.append(txt_str)
+                out.append(_clean_asr_text(txt))
             return out
         if self.mode == "qwen_asr":
             results = self.model.transcribe(
                 audio=[str(p) for p in wav_paths],
                 language=[self.language] * len(wav_paths),
             )
-            return [getattr(r, "text", str(r)).strip() for r in results]
+            return [_clean_asr_text(getattr(r, "text", str(r))) for r in results]
         out = []
         for p in wav_paths:
             res = self.pipe(str(p))
-            out.append((res.get("text", "") if isinstance(res, dict) else str(res)).strip())
+            out.append(_clean_asr_text(res.get("text", "") if isinstance(res, dict) else str(res)))
         return out
 
 
@@ -1030,7 +1045,11 @@ def recompute_agreement(
         tsrc = str(row.get("transcript_source", "") or "")
         if tsrc.startswith("human_"):
             continue
-        comp = compare_transcripts(row.get("asr_a", ""), row.get("asr_b", ""), p=local_p)
+        clean_a = _clean_asr_text(row.get("asr_a", ""))
+        clean_b = _clean_asr_text(row.get("asr_b", ""))
+        row["asr_a"] = clean_a
+        row["asr_b"] = clean_b
+        comp = compare_transcripts(clean_a, clean_b, p=local_p)
         row.update(comp)
 
     out = pd.DataFrame(rows, columns=list(df.columns))
@@ -1185,6 +1204,17 @@ def run(
     dev = device or default_device()
     cache_path = Path(f"{stem}_asr_cache.json")
     cache = _load_asr_cache(cache_path, model_a, model_b, force)
+    cache_dirty = False
+    for sec in ("asr_a", "asr_b"):
+        sec_map = cache.get(sec, {})
+        if isinstance(sec_map, dict):
+            for sid_k, raw_v in list(sec_map.items()):
+                cleaned_v = _clean_asr_text(raw_v)
+                if cleaned_v != raw_v:
+                    sec_map[sid_k] = cleaned_v
+                    cache_dirty = True
+    if cache_dirty:
+        _save_asr_cache(cache_path, cache)
 
     # Pass 1: Model A (Cohere Transcribe Arabic by default) -> unload to free VRAM
     missing_a = [sid for sid in df_in["seg_id"] if sid not in cache["asr_a"]]
