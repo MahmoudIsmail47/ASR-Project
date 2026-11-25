@@ -71,6 +71,17 @@ SUBMISSION_COLS = [
     "status", "review_status", "automatic_status",
     "segment_id", "audio_file", "changed_by", "changed_at", "change_log",
 ]
+_SNR_OWNED_COLS = (
+    "snr_energy_db", "snr_energy_source", "snr_wada_db", "snr_squim_db",
+    "squim_stoi", "squim_pesq", "snr_combined_db", "snr_label", "snr_disagree", "snr_source",
+)
+_ASR_OWNED_COLS = (
+    "asr_a", "asr_b", "asr_a_norm", "asr_b_norm", "wer", "cer", "word_diff",
+    "final_transcript", "status", "transcript_source", "asr_model_a", "asr_model_b",
+)
+_DIALECT_OWNED_COLS = (
+    "dialect", "dialect_conf", "dialect_top2", "dialect_raw", "dialect_raw_conf", "dialect_cluster",
+)
 
 
 def _parse_opt_float(val) -> Optional[float]:
@@ -1025,9 +1036,24 @@ class CorpusProject:
         if self.asr_csv.is_file():
             for r in _read_csv_dicts(self.asr_csv):
                 sid = r.get("seg_id", "")
-                if sid in by_id and (
-                    (str(r.get("asr_a", "")) != "" and str(by_id[sid].get("asr_a", "")) == "")
-                    or (str(r.get("dialect_raw", "")) != "" and str(by_id[sid].get("dialect_raw", "")) == "")
+                if sid not in by_id:
+                    continue
+                cur = by_id[sid]
+                is_human_t = str(cur.get("transcript_source") or "").startswith("human_")
+                r_status = str(r.get("status") or "")
+                c_status = str(cur.get("status") or "")
+                r_final = str(r.get("final_transcript") or "")
+                c_final = str(cur.get("final_transcript") or "")
+                if (
+                    (str(r.get("asr_a") or "") != "" and str(cur.get("asr_a") or "") == "")
+                    or (str(r.get("dialect_raw") or "") != "" and str(cur.get("dialect_raw") or "") == "")
+                    or (
+                        not is_human_t
+                        and (
+                            (r_status != "" and r_status != c_status)
+                            or r_final != c_final
+                        )
+                    )
                 ):
                     return True
         if self.dialect_csv.is_file():
@@ -1042,17 +1068,22 @@ class CorpusProject:
         fresh = self._build_initial_items()
         if keep_human_edits and self.items:
             old_map = {it["item_id"]: it for it in self.items}
-            metric_preserve = (
-                "snr_energy_db", "snr_energy_source", "snr_wada_db", "snr_squim_db",
-                "squim_stoi", "squim_pesq", "snr_combined_db", "snr_label", "snr_source",
-                "asr_a", "asr_b", "asr_a_norm", "asr_b_norm", "wer", "cer", "word_diff",
-                "final_transcript", "status", "transcript_source", "asr_model_a", "asr_model_b",
-                "dialect", "dialect_conf", "dialect_top2", "dialect_raw", "dialect_raw_conf", "dialect_cluster",
-            )
             for it in fresh:
                 old = old_map.get(it["item_id"])
                 if not old:
                     continue
+                if it.get("snr_combined_db", "") in ("", None) and old.get("snr_combined_db", "") not in ("", None):
+                    for k in _SNR_OWNED_COLS:
+                        if old.get(k, "") not in ("", None):
+                            it[k] = old[k]
+                if not it.get("asr_a") and not it.get("asr_b") and (old.get("asr_a") or old.get("asr_b")):
+                    for k in _ASR_OWNED_COLS:
+                        if old.get(k, "") not in ("", None):
+                            it[k] = old[k]
+                if not it.get("dialect") and old.get("dialect"):
+                    for k in _DIALECT_OWNED_COLS:
+                        if old.get(k, "") not in ("", None):
+                            it[k] = old[k]
                 if old.get("snr_source") == "human_override":
                     it["snr_label"] = old.get("snr_label", it["snr_label"])
                     it["snr_source"] = "human_override"
@@ -1064,16 +1095,6 @@ class CorpusProject:
                     it["edited_by"] = old["edited_by"]
                 if old.get("edit_notes"):
                     it["edit_notes"] = old["edit_notes"]
-                if not it.get("asr_a") and old.get("asr_a"):
-                    for k in (
-                        "asr_a", "asr_b", "asr_a_norm", "asr_b_norm", "wer", "cer", "word_diff",
-                        "final_transcript", "status", "transcript_source", "asr_model_a", "asr_model_b",
-                    ):
-                        if old.get(k, "") not in ("", None):
-                            it[k] = old[k]
-                for k in metric_preserve:
-                    if it.get(k, "") in ("", None) and old.get(k, "") not in ("", None):
-                        it[k] = old[k]
         changed = fresh != self.items
         self.items = fresh
         return changed
@@ -1088,9 +1109,23 @@ class CorpusProject:
         for s in segs:
             sid = s.get("seg_id", "")
             merged = dict(s)
-            merged.update(snr_map.get(sid, {}))
-            merged.update(asr_map.get(sid, {}))
-            merged.update(d_map.get(sid, {}))
+            snr_row = snr_map.get(sid, {})
+            for k in _SNR_OWNED_COLS:
+                if k in snr_row:
+                    merged[k] = snr_row[k]
+            asr_row = asr_map.get(sid, {})
+            for k in _ASR_OWNED_COLS:
+                if k in asr_row:
+                    merged[k] = asr_row[k]
+            d_row = d_map.get(sid, {})
+            if d_row:
+                for k in _DIALECT_OWNED_COLS:
+                    if k in d_row:
+                        merged[k] = d_row[k]
+            else:
+                for k in _DIALECT_OWNED_COLS:
+                    if k in asr_row and asr_row.get(k, "") not in ("", None):
+                        merged[k] = asr_row[k]
             merged["item_id"] = sid
             merged["source"] = "segment"
             items.append(self._normalize_item(merged))
