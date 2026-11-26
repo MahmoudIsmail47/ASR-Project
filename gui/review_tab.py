@@ -659,12 +659,16 @@ class ReviewTab(QWidget):
         self.btn_save_proj = QPushButton("Save Progress (Ctrl+S)")
         self.btn_summary = QPushButton("Summary && Audit Log")
         self.btn_export_transcript = QPushButton("Export Full Transcript (.txt)")
-        self.btn_export_transcript.setToolTip("Combine all speech/mixed transcripts in order into a single UTF-8 .txt file.")
+        self.btn_export_transcript.setToolTip(
+            "Combine all speech/mixed transcripts in order into a single UTF-8 .txt file "
+            "(with optional ASR-A/ASR-B fallback for unreviewed or difficult segments)."
+        )
         self.btn_export = QPushButton("Export Final CSV && .txt Files")
         set_prop(self.btn_export, "variant", "primary")
         set_hint(
             "Export <VIDEO_ID>_corpus_final.csv, 16-column <VIDEO_ID>_submission.csv (with inline change_log), "
-            "per-segment .txt files, and combined transcript .txt files.",
+            "per-segment .txt files, verified transcript files (_transcript*.txt), "
+            "and complete full-video transcript files across all categories (_transcript_full*.txt).",
             self.btn_export,
         )
         self.btn_save_proj.clicked.connect(self._save_project)
@@ -1282,14 +1286,15 @@ class ReviewTab(QWidget):
                 self,
                 "Unreviewed Segments Found",
                 f"{n_final} of {len(sp_items)} speech/mixed segments have a finalized transcript.\n"
-                "Include unreviewed segments using ASR-A as fallback?",
+                "Include remaining unreviewed/difficult segments using ASR-A (or ASR-B) fallback for a complete transcript?",
                 QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel,
             )
             if ans == QMessageBox.Cancel:
                 return
             fallback = ans == QMessageBox.Yes
 
-        default_path = str(self.project.video_dir / f"{self.project.video_id}_transcript.txt")
+        default_suffix = "_transcript_full.txt" if fallback else "_transcript.txt"
+        default_path = str(self.project.video_dir / f"{self.project.video_id}{default_suffix}")
         chosen, _ = QFileDialog.getSaveFileName(
             self,
             "Export Combined Transcript",
@@ -1320,8 +1325,11 @@ class ReviewTab(QWidget):
             f"Final Corpus CSV:\n{res['csv_path']}\n\n"
             f"Submission CSV (16-col format, {res['submission_row_count']} segments):\n"
             f"{res['submission_csv_path']}\n\n"
-            f"Segment .txt files: {res['txt_count']} beside segment .wav files.\n"
-            f"Combined transcript ({res['combined_segment_count']} segments):\n"
+            f"Segment .txt files: {res['txt_count']} beside segment .wav files.\n\n"
+            f"Verified transcript ({res['combined_segment_count']} segments):\n"
             f"{res['combined_transcript_path']}\n"
-            f"Timestamped transcript:\n{res['timestamped_transcript_path']}",
+            f"Verified timestamped transcript:\n{res['timestamped_transcript_path']}\n\n"
+            f"Complete full transcript ({res['full_segment_count']} segments, all categories):\n"
+            f"{res['full_transcript_path']}\n"
+            f"Complete timestamped transcript:\n{res['full_timestamped_transcript_path']}",
         )

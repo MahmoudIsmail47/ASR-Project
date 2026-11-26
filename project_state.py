@@ -1791,9 +1791,16 @@ class CorpusProject:
         include_timestamps: bool = False,
         fallback_to_asr_a: bool = False,
     ) -> dict:
-        """Write all speech/mixed transcripts sequentially into one UTF-8 text file."""
+        """Write speech/mixed transcripts sequentially into one UTF-8 text file.
+
+        When fallback_to_asr_a=True, all speech/mixed categories (accepted, difficult,
+        and needs_review) are included using final_transcript with asr_a -> asr_b fallback.
+        """
         self.video_dir.mkdir(parents=True, exist_ok=True)
-        suffix = "_transcript_timestamped.txt" if include_timestamps else "_transcript.txt"
+        if fallback_to_asr_a:
+            suffix = "_transcript_full_timestamped.txt" if include_timestamps else "_transcript_full.txt"
+        else:
+            suffix = "_transcript_timestamped.txt" if include_timestamps else "_transcript.txt"
         dst = Path(out_path) if out_path else (self.video_dir / f"{self.video_id}{suffix}")
 
         def _fmt_ts(sec: float) -> str:
@@ -1808,7 +1815,7 @@ class CorpusProject:
                 continue
             txt = str(it.get("final_transcript") or "").strip()
             if not txt and fallback_to_asr_a:
-                txt = str(it.get("asr_a") or "").strip()
+                txt = str(it.get("asr_a") or "").strip() or str(it.get("asr_b") or "").strip()
             if not txt:
                 continue
             if include_timestamps:
@@ -1957,7 +1964,7 @@ class CorpusProject:
         return {"path": str(dst), "row_count": len(rows)}
 
     def export_final_deliverables(self, out_csv: Optional[Path] = None) -> dict:
-        """Save state, write Step 7 final CSV, 16-col submission CSV, per-segment .txt files, and combined transcript .txt files."""
+        """Save state, write Step 7 final CSV, 16-col submission CSV, per-segment .txt files, and verified + complete full-video transcript .txt files."""
         self.save()
         csv_path = Path(out_csv) if out_csv else (self.video_dir / f"{self.video_id}_corpus_final.csv")
         _write_csv_dicts(csv_path, self.items, CORPUS_COLS)
@@ -1973,6 +1980,8 @@ class CorpusProject:
 
         plain_res = self.export_combined_transcript(include_timestamps=False, fallback_to_asr_a=False)
         ts_res = self.export_combined_transcript(include_timestamps=True, fallback_to_asr_a=False)
+        full_plain_res = self.export_combined_transcript(include_timestamps=False, fallback_to_asr_a=True)
+        full_ts_res = self.export_combined_transcript(include_timestamps=True, fallback_to_asr_a=True)
 
         return {
             "csv_path": str(csv_path),
@@ -1982,6 +1991,9 @@ class CorpusProject:
             "combined_transcript_path": plain_res["path"],
             "timestamped_transcript_path": ts_res["path"],
             "combined_segment_count": plain_res["segment_count"],
+            "full_transcript_path": full_plain_res["path"],
+            "full_timestamped_transcript_path": full_ts_res["path"],
+            "full_segment_count": full_plain_res["segment_count"],
             "stats": self.compute_summary_stats(),
         }
 
