@@ -666,7 +666,8 @@ class ReviewTab(QWidget):
         self.btn_export = QPushButton("Export Final CSV && .txt Files")
         set_prop(self.btn_export, "variant", "primary")
         set_hint(
-            "Export <VIDEO_ID>_corpus_final.csv, 16-column <VIDEO_ID>_submission.csv (with inline change_log), "
+            "Export <VIDEO_ID>_corpus_final.csv, 16-column <VIDEO_ID>_submission.csv (with inline change_log; "
+            "unfilled speech/mixed final_transcript cells fall back to System A), "
             "per-segment .txt files, verified transcript files (_transcript*.txt), "
             "and complete full-video transcript files across all categories (_transcript_full*.txt).",
             self.btn_export,

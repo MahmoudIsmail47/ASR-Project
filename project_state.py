@@ -863,6 +863,19 @@ def _map_review_status(raw_status: str) -> str:
     return "pending"
 
 
+def _exported_final_transcript(item: dict) -> str:
+    """Return final_transcript for exported CSVs, falling back to System A (asr_a)
+    for speech/mixed segments when final_transcript is empty."""
+    final_txt = str(item.get("final_transcript") or "")
+    if final_txt.strip():
+        return final_txt
+    label = str(item.get("label") or "").strip().lower()
+    status = str(item.get("status") or "").strip().lower()
+    if label in ("music", "silence") or status == "no_asr":
+        return final_txt
+    return str(item.get("asr_a") or "").strip()
+
+
 def item_has_asr(item: dict) -> bool:
     """Return True if ASR was applied to this segment (skips music/silence/no_asr and un-run rows)."""
     if not isinstance(item, dict):
@@ -1828,7 +1841,11 @@ class CorpusProject:
         return {"path": str(dst), "segment_count": len(lines), "char_count": len(content)}
 
     def export_submission_csv(self, out_csv: Optional[Path] = None) -> dict:
-        """Export a 16-column UTF-8 BOM submission CSV alongside _corpus_final.csv."""
+        """Export a 16-column UTF-8 BOM submission CSV alongside _corpus_final.csv.
+
+        Empty final_transcript cells for speech/mixed segments fall back to System A (asr_a)
+        in the exported CSV without modifying live project state or historical change_log entries.
+        """
         dst = Path(out_csv) if out_csv else (self.video_dir / f"{self.video_id}_submission.csv")
         asr_orig_map = {r["seg_id"]: r for r in _read_csv_dicts(self.asr_csv) if r.get("seg_id")}
 
@@ -1948,7 +1965,7 @@ class CorpusProject:
                     "quality": quality_v,
                     "model_A_transcript": str(it.get("asr_a") or ""),
                     "model_B_transcript": str(it.get("asr_b") or ""),
-                    "final_transcript": str(it.get("final_transcript") or ""),
+                    "final_transcript": _exported_final_transcript(it),
                     "status": status_v,
                     "review_status": review_status_v,
                     "automatic_status": auto_status,
@@ -1967,7 +1984,11 @@ class CorpusProject:
         """Save state, write Step 7 final CSV, 16-col submission CSV, per-segment .txt files, and verified + complete full-video transcript .txt files."""
         self.save()
         csv_path = Path(out_csv) if out_csv else (self.video_dir / f"{self.video_id}_corpus_final.csv")
-        _write_csv_dicts(csv_path, self.items, CORPUS_COLS)
+        export_rows = [
+            {**it, "final_transcript": _exported_final_transcript(it)}
+            for it in self.items
+        ]
+        _write_csv_dicts(csv_path, export_rows, CORPUS_COLS)
         sub_res = self.export_submission_csv()
 
         self.seg_dir.mkdir(parents=True, exist_ok=True)
